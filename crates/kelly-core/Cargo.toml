@@ -7,3 +7,7 @@ authors.workspace = true
 description = "Core numerical portfolio optimization library: ERC, HRP, Fractional Kelly, Ledoit-Wolf shrinkage, and purged walk-forward backtesting in pure base Rust"
 
 [dependencies]
+
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
