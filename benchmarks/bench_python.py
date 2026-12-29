@@ -1022,15 +1022,17 @@ def run_parity_suite(input_path: Path, periods_per_year: float = 252.0, rf_defau
 
     use_oracle = n <= 50
     kq_full = solve_kelly_quadratic_scipy(
-        ref_mean, ref_cov, 1.0, mean_rf, mode="simplex", use_slsqp_oracle=use_oracle
+        ref_mean, ref_cov, 1.0, mean_rf, mode="simplex", kkt_tol=1e-14, use_slsqp_oracle=use_oracle
     )
     kq_half = solve_kelly_quadratic_scipy(
-        ref_mean, ref_cov, 0.5, mean_rf, mode="simplex", use_slsqp_oracle=use_oracle
+        ref_mean, ref_cov, 0.5, mean_rf, mode="simplex", kkt_tol=1e-14, use_slsqp_oracle=use_oracle
     )
     kq_cap = solve_kelly_quadratic_scipy(
-        ref_mean, ref_cov, 0.5, mean_rf, mode="capped", upper_cap=cap_hi, use_slsqp_oracle=use_oracle
+        ref_mean, ref_cov, 0.5, mean_rf, mode="capped", upper_cap=cap_hi, kkt_tol=1e-14, use_slsqp_oracle=use_oracle
     )
-    kq_unc = solve_kelly_quadratic_scipy(ref_mean, ref_cov, 0.5, mean_rf, mode="unconstrained")
+    kq_unc = solve_kelly_quadratic_scipy(
+        ref_mean, ref_cov, 0.5, mean_rf, mode="unconstrained", kkt_tol=1e-14
+    )
 
     ke_full = solve_kelly_empirical_scipy(
         returns, rf, 1.0, default_rf=rf_default, kkt_tol=1e-14, use_slsqp_oracle=use_oracle
@@ -1270,6 +1272,11 @@ def main() -> None:
         if args.mode in ("bench", "both"):
             bench_res = run_benchmark(args.input, runs=args.runs, periods_per_year=args.periods_per_year)
             out["bench"] = bench_res
+            if label == "scale" or args.input.name == "scale.csv" or (
+                bench_res["n_periods"] == 2500 and bench_res["n_assets"] == 200
+            ):
+                out["scale_ms_median"] = float(bench_res["median_end_to_end_ms"])
+                out["scale_compute_ms_median"] = float(bench_res["median_compute_ms"])
         out["peak_rss_mb"] = peak_rss_mb()
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
@@ -1310,6 +1317,8 @@ def main() -> None:
                 args.parity_output.write_text(json.dumps(parity_res, indent=2) + "\n", encoding="utf-8")
         summary["datasets"][name] = entry
 
+    summary["scale_ms_median"] = float(summary["datasets"]["scale"]["bench"]["median_end_to_end_ms"])
+    summary["scale_compute_ms_median"] = float(summary["datasets"]["scale"]["bench"]["median_compute_ms"])
     summary["peak_rss_mb"] = peak_rss_mb()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

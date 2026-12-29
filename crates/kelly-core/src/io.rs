@@ -4,9 +4,10 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::thread;
 
 use crate::error::{KellyError, Result};
-use crate::linalg::Matrix;
+use crate::linalg::{resolve_thread_count, Matrix};
 
 /// Handling policy when non-numeric or empty cells appear in a numeric return CSV.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -489,10 +490,10 @@ impl ReturnPanel {
 
         let n_rows = data_lines.len();
         let n_cand = candidate_cols.len();
-        let mut raw_dates: Vec<String> = Vec::with_capacity(n_rows);
-        let mut parsed_assets: Vec<Option<f64>> = vec![None; n_rows * n_cand];
-        let mut parsed_rf: Vec<Option<f64>> = if rf_idx.is_some() {
-            vec![None; n_rows]
+        let mut raw_dates: Vec<String> = vec![String::new(); n_rows];
+        let mut parsed_assets: Vec<f64> = vec![f64::NAN; n_rows * n_cand];
+        let mut parsed_rf: Vec<f64> = if rf_idx.is_some() {
+            vec![f64::NAN; n_rows]
         } else {
             Vec::new()
         };
@@ -503,73 +504,147 @@ impl ReturnPanel {
             col_to_cand[col_i] = cand_i;
         }
 
-        for (r_idx, &(line_idx, line)) in data_lines.iter().enumerate() {
-            let mut col_count = 0_usize;
-            let row_off = r_idx * n_cand;
-            let mut row_date: Option<&str> = None;
+        let parse_chunk = |lines_chunk: &[(usize, &str)],
+                           row_offset: usize,
+                           dates_out: &mut [String],
+                           assets_out: &mut [f64],
+                           mut rf_out: Option<&mut [f64]>|
+         -> Result<()> {
+            for (local_r, &(line_idx, line)) in lines_chunk.iter().enumerate() {
+                let r_idx = row_offset + local_r;
+                let mut col_count = 0_usize;
+                let dst_row = &mut assets_out[local_r * n_cand..(local_r + 1) * n_cand];
+                let mut row_date: Option<&str> = None;
 
-            for cell in line.split(',') {
-                if col_count >= ncols {
+                for cell in line.split(',') {
+                    if col_count >= ncols {
+                        return Err(KellyError::ParseError {
+                            line: line_idx + 1,
+                            column: col_count + 1,
+                            message: format!("row exceeds header column count {ncols}"),
+                        });
+                    }
+                    if Some(col_count) == date_idx {
+                        row_date = Some(cell.trim());
+                    } else if Some(col_count) == rf_idx {
+                        let v = parse_finite_cell(cell);
+                        if v.is_none() && missing_policy == MissingPolicy::Error {
+                            return Err(KellyError::ParseError {
+                                line: line_idx + 1,
+                                column: col_count + 1,
+                                message: format!(
+                                    "missing or non-finite risk-free cell `{cell}` in column `{}`",
+                                    headers[col_count]
+                                ),
+                            });
+                        }
+                        if let Some(rf_slice) = rf_out.as_deref_mut() {
+                            rf_slice[local_r] = v.unwrap_or(f64::NAN);
+                        }
+                    } else {
+                        let cand_i = col_to_cand[col_count];
+                        let v = parse_finite_cell(cell);
+                        if v.is_none() && missing_policy == MissingPolicy::Error {
+                            return Err(KellyError::ParseError {
+                                line: line_idx + 1,
+                                column: col_count + 1,
+                                message: format!(
+                                    "missing or non-finite numeric cell `{cell}` in column `{}`",
+                                    headers[col_count]
+                                ),
+                            });
+                        }
+                        dst_row[cand_i] = v.unwrap_or(f64::NAN);
+                    }
+                    col_count += 1;
+                }
+                if col_count != ncols {
                     return Err(KellyError::ParseError {
                         line: line_idx + 1,
-                        column: col_count + 1,
-                        message: format!("row exceeds header column count {ncols}"),
+                        column: col_count,
+                        message: format!(
+                            "expected {ncols} CSV columns to match header, found {col_count}"
+                        ),
                     });
                 }
-                if Some(col_count) == date_idx {
-                    row_date = Some(cell.trim());
-                } else if Some(col_count) == rf_idx {
-                    let v = parse_finite_cell(cell);
-                    if v.is_none() && missing_policy == MissingPolicy::Error {
-                        return Err(KellyError::ParseError {
-                            line: line_idx + 1,
-                            column: col_count + 1,
-                            message: format!(
-                                "missing or non-finite risk-free cell `{cell}` in column `{}`",
-                                headers[col_count]
-                            ),
-                        });
-                    }
-                    parsed_rf[r_idx] = v;
+                dates_out[local_r] = match row_date {
+                    Some(d) => d.to_string(),
+                    None => r_idx.to_string(),
+                };
+            }
+            Ok(())
+        };
+
+        let total_cells = n_rows.saturating_mul(n_cand);
+        let parse_threads = if total_cells >= 50_000 {
+            resolve_thread_count(None, n_rows).min(8)
+        } else {
+            1
+        };
+        if parse_threads <= 1 {
+            let rf_opt = if rf_idx.is_some() {
+                Some(parsed_rf.as_mut_slice())
+            } else {
+                None
+            };
+            parse_chunk(&data_lines, 0, &mut raw_dates, &mut parsed_assets, rf_opt)?;
+        } else {
+            let rows_per = n_rows.div_ceil(parse_threads);
+            let mut results: Vec<Result<()>> = Vec::with_capacity(parse_threads);
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(parse_threads);
+                let mut d_rest = raw_dates.as_mut_slice();
+                let mut a_rest = parsed_assets.as_mut_slice();
+                let mut rf_rest = if rf_idx.is_some() {
+                    Some(parsed_rf.as_mut_slice())
                 } else {
-                    let cand_i = col_to_cand[col_count];
-                    let v = parse_finite_cell(cell);
-                    if v.is_none() && missing_policy == MissingPolicy::Error {
-                        return Err(KellyError::ParseError {
-                            line: line_idx + 1,
-                            column: col_count + 1,
-                            message: format!(
-                                "missing or non-finite numeric cell `{cell}` in column `{}`",
-                                headers[col_count]
-                            ),
-                        });
-                    }
-                    parsed_assets[row_off + cand_i] = v;
+                    None
+                };
+                let mut start = 0_usize;
+                while start < n_rows {
+                    let end = (start + rows_per).min(n_rows);
+                    let chunk_rows = end - start;
+                    let lines_chunk = &data_lines[start..end];
+                    let (d_chunk, d_next) = d_rest.split_at_mut(chunk_rows);
+                    d_rest = d_next;
+                    let (a_chunk, a_next) = a_rest.split_at_mut(chunk_rows * n_cand);
+                    a_rest = a_next;
+                    let rf_chunk = match rf_rest.take() {
+                        Some(slice) => {
+                            let (c, next) = slice.split_at_mut(chunk_rows);
+                            rf_rest = Some(next);
+                            Some(c)
+                        }
+                        None => None,
+                    };
+                    let row_off = start;
+                    handles.push(s.spawn(move || {
+                        parse_chunk(lines_chunk, row_off, d_chunk, a_chunk, rf_chunk)
+                    }));
+                    start = end;
                 }
-                col_count += 1;
-            }
-            if col_count != ncols {
-                return Err(KellyError::ParseError {
-                    line: line_idx + 1,
-                    column: col_count,
-                    message: format!(
-                        "expected {ncols} CSV columns to match header, found {col_count}"
-                    ),
-                });
-            }
-            match row_date {
-                Some(d) => raw_dates.push(d.to_string()),
-                None => raw_dates.push(r_idx.to_string()),
+                for h in handles {
+                    match h.join() {
+                        Ok(r) => results.push(r),
+                        Err(_) => results.push(Err(KellyError::InvalidParameter {
+                            name: "csv_parse_thread",
+                            message: "worker thread failed during CSV parsing".to_string(),
+                        })),
+                    }
+                }
+            });
+            for res in results {
+                res?;
             }
         }
 
-        finalize_panel_from_flat(
+        finalize_panel_from_dense(
             &headers,
             &candidate_cols,
-            &raw_dates,
-            &parsed_assets,
+            raw_dates,
+            parsed_assets,
             if rf_idx.is_some() {
-                Some(&parsed_rf)
+                Some(parsed_rf)
             } else {
                 None
             },
@@ -850,6 +925,104 @@ fn resolve_auto_columns(
         };
 
     Ok((date_idx, rf_idx))
+}
+
+/// Zero-copy finalizer for dense `f64` buffers using `f64::NAN` as the missing sentinel.
+/// Avoids copying `parsed_assets` or re-scanning finiteness when no rows/columns are dropped.
+#[allow(clippy::too_many_arguments)]
+fn finalize_panel_from_dense(
+    headers: &[String],
+    candidate_cols: &[usize],
+    raw_dates: Vec<String>,
+    parsed_assets: Vec<f64>,
+    parsed_rf: Option<Vec<f64>>,
+    n_rows: usize,
+    n_cand: usize,
+    missing_policy: MissingPolicy,
+) -> Result<ReturnPanel> {
+    let mut kept_rows: Vec<usize> = Vec::with_capacity(n_rows);
+    let mut kept_cols: Vec<usize> = Vec::with_capacity(n_cand);
+
+    match missing_policy {
+        MissingPolicy::Error | MissingPolicy::DropRow => {
+            kept_cols.extend(0..n_cand);
+            for r in 0..n_rows {
+                let row_slice = &parsed_assets[r * n_cand..(r + 1) * n_cand];
+                let row_ok = row_slice.iter().all(|v| v.is_finite())
+                    && parsed_rf.as_ref().is_none_or(|rf| rf[r].is_finite());
+                if row_ok {
+                    kept_rows.push(r);
+                }
+            }
+        }
+        MissingPolicy::DropColumn => {
+            if let Some(ref rf) = parsed_rf {
+                for (r, rf_val) in rf.iter().enumerate() {
+                    if rf_val.is_finite() {
+                        kept_rows.push(r);
+                    }
+                }
+            } else {
+                kept_rows.extend(0..n_rows);
+            }
+            kept_cols.extend((0..n_cand).filter(|&c| {
+                kept_rows
+                    .iter()
+                    .all(|&r| parsed_assets[r * n_cand + c].is_finite())
+            }));
+        }
+    }
+
+    if kept_rows.is_empty() || kept_cols.is_empty() {
+        return Err(KellyError::EmptyInput {
+            context: "ReturnPanel::from_wide_table after missing filtering",
+        });
+    }
+
+    let assets: Vec<String> = kept_cols
+        .iter()
+        .map(|&c| headers[candidate_cols[c]].clone())
+        .collect();
+
+    // Fast zero-copy path when every row and column survived missing filtering
+    if kept_rows.len() == n_rows && kept_cols.len() == n_cand {
+        let returns = Matrix::from_vec_unchecked_finite(n_rows, n_cand, parsed_assets);
+        return ReturnPanel::new(raw_dates, assets, returns, parsed_rf);
+    }
+
+    let dates: Vec<String> = kept_rows.iter().map(|&r| raw_dates[r].clone()).collect();
+    let mut data = Vec::with_capacity(kept_rows.len() * kept_cols.len());
+    for &r in &kept_rows {
+        let row_off = r * n_cand;
+        for &c in &kept_cols {
+            let v = parsed_assets[row_off + c];
+            if !v.is_finite() {
+                return Err(KellyError::EmptyInput {
+                    context: "ReturnPanel::from_wide_table value extraction",
+                });
+            }
+            data.push(v);
+        }
+    }
+    let risk_free = match parsed_rf {
+        Some(rf) => {
+            let mut rf_out = Vec::with_capacity(kept_rows.len());
+            for &r in &kept_rows {
+                let v = rf[r];
+                if !v.is_finite() {
+                    return Err(KellyError::EmptyInput {
+                        context: "ReturnPanel::from_wide_table rf extraction",
+                    });
+                }
+                rf_out.push(v);
+            }
+            Some(rf_out)
+        }
+        None => None,
+    };
+
+    let returns = Matrix::from_vec_unchecked_finite(kept_rows.len(), kept_cols.len(), data);
+    ReturnPanel::new(dates, assets, returns, risk_free)
 }
 
 #[allow(clippy::too_many_arguments)]

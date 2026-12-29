@@ -2,10 +2,11 @@
 //! transaction cost accounting, Probabilistic & Deflated Sharpe Ratios,
 //! and multi-core Politis-Romano stationary block bootstrap inference.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use crate::covariance::{estimate_covariance, CovarianceEstimator};
-use crate::erc::{solve_erc, RiskBudgetConfig};
+use crate::covariance::{estimate_covariance_slice_with_ws, CovWorkspace, CovarianceEstimator};
+use crate::erc::{solve_erc_with_ws, ErcWorkspace, RiskBudgetConfig};
 use crate::error::{KellyError, Result};
 use crate::hrp::{solve_hrp, HrpConfig};
 use crate::io::ReturnPanel;
@@ -904,13 +905,21 @@ fn compute_performance_metrics_with_threads(
     })
 }
 
+#[derive(Debug, Default)]
+struct FoldWorkspace {
+    cov_ws: CovWorkspace,
+    erc_ws: ErcWorkspace,
+}
+
 fn solve_fold_weights(
     panel: &ReturnPanel,
     spec: FoldSpec,
     config: &WalkForwardConfig,
+    ws: &mut FoldWorkspace,
 ) -> Result<(Vec<f64>, Option<f64>)> {
     let n = panel.n_assets();
-    let train_returns = panel.returns.slice_rows(spec.train_start, spec.train_end)?;
+    let t_train = spec.train_end - spec.train_start;
+    let raw_slice = &panel.returns.as_slice()[spec.train_start * n..spec.train_end * n];
     let train_rf = panel
         .risk_free
         .as_ref()
@@ -919,7 +928,14 @@ fn solve_fold_weights(
     match &config.strategy {
         AllocationStrategy::EqualWeight => Ok((vec![1.0 / (n as f64); n], None)),
         AllocationStrategy::InverseVolatility => {
-            let est = estimate_covariance(&train_returns, &config.covariance_estimator)?;
+            let est = estimate_covariance_slice_with_ws(
+                raw_slice,
+                t_train,
+                n,
+                &config.covariance_estimator,
+                Some(1),
+                &mut ws.cov_ws,
+            )?;
             let mut sum_inv = NeumaierSum::new();
             let mut inv_vol = Vec::with_capacity(n);
             for (idx, &v) in est.volatilities.iter().enumerate() {
@@ -935,12 +951,26 @@ fn solve_fold_weights(
             Ok((weights, est.shrinkage_intensity))
         }
         AllocationStrategy::Erc(erc_cfg) => {
-            let est = estimate_covariance(&train_returns, &config.covariance_estimator)?;
-            let res = solve_erc(&est.covariance, erc_cfg)?;
+            let est = estimate_covariance_slice_with_ws(
+                raw_slice,
+                t_train,
+                n,
+                &config.covariance_estimator,
+                Some(1),
+                &mut ws.cov_ws,
+            )?;
+            let res = solve_erc_with_ws(&est.covariance, erc_cfg, &mut ws.erc_ws)?;
             Ok((res.weights, est.shrinkage_intensity))
         }
         AllocationStrategy::Hrp(hrp_cfg) => {
-            let est = estimate_covariance(&train_returns, &config.covariance_estimator)?;
+            let est = estimate_covariance_slice_with_ws(
+                raw_slice,
+                t_train,
+                n,
+                &config.covariance_estimator,
+                Some(1),
+                &mut ws.cov_ws,
+            )?;
             let res = solve_hrp(&est.covariance, hrp_cfg)?;
             Ok((res.weights, est.shrinkage_intensity))
         }
@@ -953,7 +983,14 @@ fn solve_fold_weights(
                 .unwrap_or_else(|| KellyConstraints::long_only_simplex(n));
             match kelly_cfg.objective {
                 KellyObjective::QuadraticLogApprox => {
-                    let est = estimate_covariance(&train_returns, &config.covariance_estimator)?;
+                    let est = estimate_covariance_slice_with_ws(
+                        raw_slice,
+                        t_train,
+                        n,
+                        &config.covariance_estimator,
+                        Some(1),
+                        &mut ws.cov_ws,
+                    )?;
                     let mut kcfg = *kelly_cfg;
                     if let Some(rf_slice) = train_rf {
                         let mut rf_acc = NeumaierSum::new();
@@ -966,6 +1003,8 @@ fn solve_fold_weights(
                     Ok((res.weights, est.shrinkage_intensity))
                 }
                 KellyObjective::ExactEmpiricalLogGrowth => {
+                    let train_returns =
+                        panel.returns.slice_rows(spec.train_start, spec.train_end)?;
                     let res = solve_kelly_empirical(&train_returns, train_rf, &c, kelly_cfg)?;
                     Ok((res.weights, None))
                 }
@@ -1014,26 +1053,31 @@ pub fn run_walk_forward(panel: &ReturnPanel, config: &WalkForwardConfig) -> Resu
     // Solve all independent fold optimizations in parallel via std::thread::scope
     // using round-robin striping to balance both rolling and expanding windows across cores
     let solved_folds: Vec<(Vec<f64>, Option<f64>)> = if threads <= 1 || n_folds == 1 {
+        let mut ws = FoldWorkspace::default();
         let mut out = Vec::with_capacity(n_folds);
         for &spec in &fold_specs {
-            out.push(solve_fold_weights(panel, spec, config)?);
+            out.push(solve_fold_weights(panel, spec, config, &mut ws)?);
         }
         out
     } else {
         type IndexedFoldBatch = Vec<(usize, (Vec<f64>, Option<f64>))>;
         let specs_slice = fold_specs.as_slice();
+        let next_fold = AtomicUsize::new(0);
         let mut worker_results: Vec<Result<IndexedFoldBatch>> = Vec::with_capacity(threads);
         thread::scope(|s| {
             let mut handles = Vec::with_capacity(threads);
-            for tid in 0..threads {
+            let next_ref = &next_fold;
+            for _ in 0..threads {
                 handles.push(s.spawn(move || -> Result<IndexedFoldBatch> {
-                    let cap = (n_folds.saturating_sub(tid)).div_ceil(threads);
-                    let mut local = Vec::with_capacity(cap);
-                    let mut idx = tid;
-                    while idx < n_folds {
-                        let solved = solve_fold_weights(panel, specs_slice[idx], config)?;
+                    let mut local = Vec::new();
+                    let mut ws = FoldWorkspace::default();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n_folds {
+                            break;
+                        }
+                        let solved = solve_fold_weights(panel, specs_slice[idx], config, &mut ws)?;
                         local.push((idx, solved));
-                        idx += threads;
                     }
                     Ok(local)
                 }));

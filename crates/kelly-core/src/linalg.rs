@@ -308,7 +308,8 @@ impl Matrix {
         Ok(out)
     }
 
-    /// Computes matrix-matrix product `A * B`.
+    /// Computes symmetric matrix-matrix product `A * B` using cache-blocked 4x8
+    /// register-tiled FMA micro-kernels (`KC = 64`).
     pub fn mat_mul(&self, other: &Self) -> Result<Self> {
         if self.ncols != other.nrows {
             return Err(KellyError::InvalidDimension {
@@ -321,32 +322,109 @@ impl Matrix {
         let k_dim = self.ncols;
         let n = other.ncols;
         let mut out = vec![0.0_f64; m * n];
-        for i in 0..m {
-            let out_row = &mut out[i * n..(i + 1) * n];
-            let a_row = &self.data[i * k_dim..(i + 1) * k_dim];
-            let mut k = 0_usize;
-            while k + 4 <= k_dim {
-                let a0 = a_row[k];
-                let a1 = a_row[k + 1];
-                let a2 = a_row[k + 2];
-                let a3 = a_row[k + 3];
-                let b0 = &other.data[k * n..(k + 1) * n];
-                let b1 = &other.data[(k + 1) * n..(k + 2) * n];
-                let b2 = &other.data[(k + 2) * n..(k + 3) * n];
-                let b3 = &other.data[(k + 3) * n..(k + 4) * n];
-                axpy4_rows_unrolled4(out_row, a0, b0, a1, b1, a2, b2, a3, b3);
-                k += 4;
-            }
-            while k < k_dim {
-                let aik = a_row[k];
-                if aik != 0.0 {
-                    let b_row = &other.data[k * n..(k + 1) * n];
-                    axpy_unrolled4(out_row, aik, b_row);
+        if m == 0 || k_dim == 0 || n == 0 {
+            return Self::new(m, n, out);
+        }
+        const KC: usize = 64;
+        let a = self.data.as_slice();
+        let b = other.data.as_slice();
+        let mut k0 = 0_usize;
+        while k0 < k_dim {
+            let k_end = (k0 + KC).min(k_dim);
+            let mut i = 0_usize;
+            while i + 4 <= m {
+                let mut j = 0_usize;
+                while j + 8 <= n {
+                    let mut c0 = [0.0_f64; 8];
+                    let mut c1 = [0.0_f64; 8];
+                    let mut c2 = [0.0_f64; 8];
+                    let mut c3 = [0.0_f64; 8];
+                    for k in k0..k_end {
+                        let a0 = a[i * k_dim + k];
+                        let a1 = a[(i + 1) * k_dim + k];
+                        let a2 = a[(i + 2) * k_dim + k];
+                        let a3 = a[(i + 3) * k_dim + k];
+                        let bk = &b[k * n + j..k * n + j + 8];
+                        for c in 0..8 {
+                            let bv = bk[c];
+                            c0[c] = fma_f64(a0, bv, c0[c]);
+                            c1[c] = fma_f64(a1, bv, c1[c]);
+                            c2[c] = fma_f64(a2, bv, c2[c]);
+                            c3[c] = fma_f64(a3, bv, c3[c]);
+                        }
+                    }
+                    for c in 0..8 {
+                        out[i * n + j + c] += c0[c];
+                        out[(i + 1) * n + j + c] += c1[c];
+                        out[(i + 2) * n + j + c] += c2[c];
+                        out[(i + 3) * n + j + c] += c3[c];
+                    }
+                    j += 8;
                 }
-                k += 1;
+                if j < n {
+                    for k in k0..k_end {
+                        let bk = &b[k * n + j..(k + 1) * n];
+                        axpy_unrolled4(&mut out[i * n + j..(i + 1) * n], a[i * k_dim + k], bk);
+                        axpy_unrolled4(
+                            &mut out[(i + 1) * n + j..(i + 2) * n],
+                            a[(i + 1) * k_dim + k],
+                            bk,
+                        );
+                        axpy_unrolled4(
+                            &mut out[(i + 2) * n + j..(i + 3) * n],
+                            a[(i + 2) * k_dim + k],
+                            bk,
+                        );
+                        axpy_unrolled4(
+                            &mut out[(i + 3) * n + j..(i + 4) * n],
+                            a[(i + 3) * k_dim + k],
+                            bk,
+                        );
+                    }
+                }
+                i += 4;
             }
+            while i < m {
+                let out_row = &mut out[i * n..(i + 1) * n];
+                let a_row = &a[i * k_dim..(i + 1) * k_dim];
+                let mut k = k0;
+                while k + 4 <= k_end {
+                    let b0 = &b[k * n..(k + 1) * n];
+                    let b1 = &b[(k + 1) * n..(k + 2) * n];
+                    let b2 = &b[(k + 2) * n..(k + 3) * n];
+                    let b3 = &b[(k + 3) * n..(k + 4) * n];
+                    axpy4_rows_unrolled4(
+                        out_row,
+                        a_row[k],
+                        b0,
+                        a_row[k + 1],
+                        b1,
+                        a_row[k + 2],
+                        b2,
+                        a_row[k + 3],
+                        b3,
+                    );
+                    k += 4;
+                }
+                while k < k_end {
+                    let aik = a_row[k];
+                    if aik != 0.0 {
+                        axpy_unrolled4(out_row, aik, &b[k * n..(k + 1) * n]);
+                    }
+                    k += 1;
+                }
+                i += 1;
+            }
+            k0 = k_end;
         }
         Self::new(m, n, out)
+    }
+
+    /// Creates a matrix directly from pre-validated finite storage (`nrows * ncols == data.len()`).
+    #[inline]
+    pub(crate) fn from_vec_unchecked_finite(nrows: usize, ncols: usize, data: Vec<f64>) -> Self {
+        debug_assert_eq!(nrows * ncols, data.len());
+        Self { nrows, ncols, data }
     }
 
     /// Computes the symmetric Gram matrix `A^T * A` (`ncols x ncols`) with exact symmetry.
@@ -365,7 +443,7 @@ impl Matrix {
         }
 
         let work = t.saturating_mul(n).saturating_mul(n);
-        let threads = if work >= 1_500_000 {
+        let threads = if work >= 4_000_000 {
             resolve_thread_count(n_threads, n)
         } else {
             1
@@ -373,7 +451,7 @@ impl Matrix {
 
         let data = self.data.as_slice();
         if threads <= 1 {
-            accumulate_gram_band(data, n, 0, n, &mut out);
+            accumulate_gram_band(data, t, n, 0, n, &mut out);
         } else {
             let bands = split_upper_triangle_bands(n, threads);
             thread::scope(|s| {
@@ -386,7 +464,7 @@ impl Matrix {
                     rest = next_rest;
                     prev_end = row_end;
                     s.spawn(move || {
-                        accumulate_gram_band(data, n, row_start, row_end, band_out);
+                        accumulate_gram_band(data, t, n, row_start, row_end, band_out);
                     });
                 }
             });
@@ -400,7 +478,7 @@ impl Matrix {
         Self::new(n, n, out)
     }
 
-    /// Computes `A^T * B` (`A.ncols x B.ncols`) efficiently in 4-row blocked row-major order.
+    /// Computes `A^T * B` (`A.ncols x B.ncols`) efficiently in cache-blocked 4x8 register tiles.
     pub fn transpose_mul(&self, other: &Self) -> Result<Self> {
         self.transpose_mul_parallel(other, Some(1))
     }
@@ -424,7 +502,7 @@ impl Matrix {
         }
 
         let work = t.saturating_mul(m).saturating_mul(n);
-        let threads = if work >= 1_500_000 {
+        let threads = if work >= 4_000_000 {
             resolve_thread_count(n_threads, m)
         } else {
             1
@@ -587,48 +665,231 @@ pub(crate) fn split_upper_triangle_bands(n: usize, n_threads: usize) -> Vec<(usi
     bands
 }
 
-fn accumulate_gram_band(
+/// Portable hardware-FMA helper: emits single-rounding `fmla` on AArch64 and
+/// x86-64 with `+fma` without triggering slow software `libm::fma` on baseline targets.
+#[inline(always)]
+pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
+/// Cache-blocked 4x8 register-tiled upper-triangle Gram accumulator `band_out += X^T * X`
+/// for rows `row_start..row_end` of the symmetric `n x n` output matrix.
+/// `band_out` has shape `(row_end - row_start) x n` and must be pre-zeroed by caller.
+pub(crate) fn accumulate_gram_band(
     data: &[f64],
+    t: usize,
     n: usize,
     row_start: usize,
     row_end: usize,
     band_out: &mut [f64],
 ) {
-    let mut row_chunks = data.chunks_exact(4 * n);
-    for chunk4 in &mut row_chunks {
-        let (r0, rest) = chunk4.split_at(n);
-        let (r1, rest) = rest.split_at(n);
-        let (r2, r3) = rest.split_at(n);
-        for i in row_start..row_end {
-            let local_i = i - row_start;
-            let out_row = &mut band_out[local_i * n + i..(local_i + 1) * n];
-            axpy4_rows_unrolled4(
-                out_row,
-                r0[i],
-                &r0[i..],
-                r1[i],
-                &r1[i..],
-                r2[i],
-                &r2[i..],
-                r3[i],
-                &r3[i..],
-            );
-        }
-    }
-    for row in row_chunks.remainder().chunks_exact(n) {
-        for i in row_start..row_end {
-            let xi = row[i];
-            if xi != 0.0 {
-                let local_i = i - row_start;
-                let out_row = &mut band_out[local_i * n + i..(local_i + 1) * n];
-                axpy_unrolled4(out_row, xi, &row[i..]);
+    accumulate_weighted_gram_band(data, None, t, n, row_start, row_end, band_out);
+}
+
+/// Cache-blocked GotoBLAS-ordered 4x8 register-tiled upper-triangle accumulator
+/// `band_out += X^T * diag(weights) * X` for rows `row_start..row_end`.
+/// When `weights` is `None`, all observation weights are implicitly `1.0`.
+/// Loop order (`r0: KC=64` -> `j0: NC=64` -> `i: 4` -> `j: 8`) keeps the `B` slab (32 KB)
+/// and `A` micro-panel (2 KB) resident in L1d across all `i` iterations for any `N`.
+pub(crate) fn accumulate_weighted_gram_band(
+    data: &[f64],
+    weights: Option<&[f64]>,
+    t: usize,
+    n: usize,
+    row_start: usize,
+    row_end: usize,
+    band_out: &mut [f64],
+) {
+    const KC: usize = 64;
+    const NC: usize = 64;
+    let mut r0 = 0_usize;
+    while r0 < t {
+        let r_end = (r0 + KC).min(t);
+        let rows = &data[r0 * n..r_end * n];
+        let mut j0 = row_start;
+        while j0 < n {
+            let j_end = (j0 + NC).min(n);
+            let mut i = row_start;
+            while i + 4 <= row_end && i < j_end {
+                let li = i - row_start;
+                let o0 = li * n;
+                let o1 = (li + 1) * n;
+                let o2 = (li + 2) * n;
+                let o3 = (li + 3) * n;
+
+                // Diagonal 4x4 block (only when diagonal falls inside [j0, j_end))
+                if i >= j0 && i < j_end {
+                    let mut c0 = [0.0_f64; 4];
+                    let mut c1 = [0.0_f64; 4];
+                    let mut c2 = [0.0_f64; 4];
+                    let mut c3 = [0.0_f64; 4];
+                    match weights {
+                        Some(w) => {
+                            for (kr, row) in rows.chunks_exact(n).enumerate() {
+                                let wr = w[r0 + kr];
+                                let x0 = row[i];
+                                let x1 = row[i + 1];
+                                let x2 = row[i + 2];
+                                let x3 = row[i + 3];
+                                let a0 = wr * x0;
+                                let a1 = wr * x1;
+                                let a2 = wr * x2;
+                                let a3 = wr * x3;
+                                c0[0] = fma_f64(a0, x0, c0[0]);
+                                c0[1] = fma_f64(a0, x1, c0[1]);
+                                c0[2] = fma_f64(a0, x2, c0[2]);
+                                c0[3] = fma_f64(a0, x3, c0[3]);
+                                c1[1] = fma_f64(a1, x1, c1[1]);
+                                c1[2] = fma_f64(a1, x2, c1[2]);
+                                c1[3] = fma_f64(a1, x3, c1[3]);
+                                c2[2] = fma_f64(a2, x2, c2[2]);
+                                c2[3] = fma_f64(a2, x3, c2[3]);
+                                c3[3] = fma_f64(a3, x3, c3[3]);
+                            }
+                        }
+                        None => {
+                            for row in rows.chunks_exact(n) {
+                                let x0 = row[i];
+                                let x1 = row[i + 1];
+                                let x2 = row[i + 2];
+                                let x3 = row[i + 3];
+                                c0[0] = fma_f64(x0, x0, c0[0]);
+                                c0[1] = fma_f64(x0, x1, c0[1]);
+                                c0[2] = fma_f64(x0, x2, c0[2]);
+                                c0[3] = fma_f64(x0, x3, c0[3]);
+                                c1[1] = fma_f64(x1, x1, c1[1]);
+                                c1[2] = fma_f64(x1, x2, c1[2]);
+                                c1[3] = fma_f64(x1, x3, c1[3]);
+                                c2[2] = fma_f64(x2, x2, c2[2]);
+                                c2[3] = fma_f64(x2, x3, c2[3]);
+                                c3[3] = fma_f64(x3, x3, c3[3]);
+                            }
+                        }
+                    }
+                    band_out[o0 + i] += c0[0];
+                    band_out[o0 + i + 1] += c0[1];
+                    band_out[o0 + i + 2] += c0[2];
+                    band_out[o0 + i + 3] += c0[3];
+                    band_out[o1 + i + 1] += c1[1];
+                    band_out[o1 + i + 2] += c1[2];
+                    band_out[o1 + i + 3] += c1[3];
+                    band_out[o2 + i + 2] += c2[2];
+                    band_out[o2 + i + 3] += c2[3];
+                    band_out[o3 + i + 3] += c3[3];
+                }
+
+                // Strictly upper-triangular 4x8 panels inside [max(j0, i + 4), j_end)
+                let mut j = j0.max(i + 4);
+                while j + 8 <= j_end {
+                    let mut c0 = [0.0_f64; 8];
+                    let mut c1 = [0.0_f64; 8];
+                    let mut c2 = [0.0_f64; 8];
+                    let mut c3 = [0.0_f64; 8];
+                    match weights {
+                        Some(w) => {
+                            for (kr, row) in rows.chunks_exact(n).enumerate() {
+                                let wr = w[r0 + kr];
+                                let a0 = wr * row[i];
+                                let a1 = wr * row[i + 1];
+                                let a2 = wr * row[i + 2];
+                                let a3 = wr * row[i + 3];
+                                let bj = &row[j..j + 8];
+                                for c in 0..8 {
+                                    let bv = bj[c];
+                                    c0[c] = fma_f64(a0, bv, c0[c]);
+                                    c1[c] = fma_f64(a1, bv, c1[c]);
+                                    c2[c] = fma_f64(a2, bv, c2[c]);
+                                    c3[c] = fma_f64(a3, bv, c3[c]);
+                                }
+                            }
+                        }
+                        None => {
+                            for row in rows.chunks_exact(n) {
+                                let a0 = row[i];
+                                let a1 = row[i + 1];
+                                let a2 = row[i + 2];
+                                let a3 = row[i + 3];
+                                let bj = &row[j..j + 8];
+                                for c in 0..8 {
+                                    let bv = bj[c];
+                                    c0[c] = fma_f64(a0, bv, c0[c]);
+                                    c1[c] = fma_f64(a1, bv, c1[c]);
+                                    c2[c] = fma_f64(a2, bv, c2[c]);
+                                    c3[c] = fma_f64(a3, bv, c3[c]);
+                                }
+                            }
+                        }
+                    }
+                    for c in 0..8 {
+                        band_out[o0 + j + c] += c0[c];
+                        band_out[o1 + j + c] += c1[c];
+                        band_out[o2 + j + c] += c2[c];
+                        band_out[o3 + j + c] += c3[c];
+                    }
+                    j += 8;
+                }
+                if j < j_end {
+                    let tail_len = j_end - j;
+                    let mut c0 = [0.0_f64; 8];
+                    let mut c1 = [0.0_f64; 8];
+                    let mut c2 = [0.0_f64; 8];
+                    let mut c3 = [0.0_f64; 8];
+                    for (kr, row) in rows.chunks_exact(n).enumerate() {
+                        let wr = weights.map_or(1.0, |w| w[r0 + kr]);
+                        let a0 = wr * row[i];
+                        let a1 = wr * row[i + 1];
+                        let a2 = wr * row[i + 2];
+                        let a3 = wr * row[i + 3];
+                        let bj = &row[j..j_end];
+                        for (c, &bv) in bj.iter().enumerate() {
+                            c0[c] = fma_f64(a0, bv, c0[c]);
+                            c1[c] = fma_f64(a1, bv, c1[c]);
+                            c2[c] = fma_f64(a2, bv, c2[c]);
+                            c3[c] = fma_f64(a3, bv, c3[c]);
+                        }
+                    }
+                    for c in 0..tail_len {
+                        band_out[o0 + j + c] += c0[c];
+                        band_out[o1 + j + c] += c1[c];
+                        band_out[o2 + j + c] += c2[c];
+                        band_out[o3 + j + c] += c3[c];
+                    }
+                }
+                i += 4;
             }
+            // Remaining 0..3 rows inside [j0, j_end)
+            while i < row_end {
+                let col_start = j0.max(i);
+                if col_start < j_end {
+                    let local_i = i - row_start;
+                    let out_row = &mut band_out[local_i * n + col_start..local_i * n + j_end];
+                    for (kr, row) in rows.chunks_exact(n).enumerate() {
+                        let wr = weights.map_or(1.0, |w| w[r0 + kr]);
+                        let xi = wr * row[i];
+                        if xi != 0.0 {
+                            axpy_unrolled4(out_row, xi, &row[col_start..j_end]);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            j0 = j_end;
         }
+        r0 = r_end;
     }
 }
 
+/// Cache-blocked 4x8 register-tiled accumulator `band_out += A^T * B` for rows
+/// `row_start..row_end` of the `m x n` output matrix (`A` is `t x m`, `B` is `t x n`).
 #[allow(clippy::too_many_arguments)]
-fn accumulate_transpose_mul_band(
+pub(crate) fn accumulate_transpose_mul_band(
     a_data: &[f64],
     b_data: &[f64],
     t: usize,
@@ -638,38 +899,260 @@ fn accumulate_transpose_mul_band(
     row_end: usize,
     band_out: &mut [f64],
 ) {
-    let mut r = 0_usize;
-    while r + 4 <= t {
-        let a0 = &a_data[r * m..(r + 1) * m];
-        let a1 = &a_data[(r + 1) * m..(r + 2) * m];
-        let a2 = &a_data[(r + 2) * m..(r + 3) * m];
-        let a3 = &a_data[(r + 3) * m..(r + 4) * m];
-        let b0 = &b_data[r * n..(r + 1) * n];
-        let b1 = &b_data[(r + 1) * n..(r + 2) * n];
-        let b2 = &b_data[(r + 2) * n..(r + 3) * n];
-        let b3 = &b_data[(r + 3) * n..(r + 4) * n];
-        for i in row_start..row_end {
+    const KC: usize = 256;
+    let mut r0 = 0_usize;
+    while r0 < t {
+        let r_end = (r0 + KC).min(t);
+        let mut i = row_start;
+        while i + 4 <= row_end {
+            let li = i - row_start;
+            let o0 = li * n;
+            let o1 = (li + 1) * n;
+            let o2 = (li + 2) * n;
+            let o3 = (li + 3) * n;
+
+            let mut j = 0_usize;
+            while j + 8 <= n {
+                let mut c0 = [0.0_f64; 8];
+                let mut c1 = [0.0_f64; 8];
+                let mut c2 = [0.0_f64; 8];
+                let mut c3 = [0.0_f64; 8];
+                for r in r0..r_end {
+                    let a_base = r * m + i;
+                    let a0 = a_data[a_base];
+                    let a1 = a_data[a_base + 1];
+                    let a2 = a_data[a_base + 2];
+                    let a3 = a_data[a_base + 3];
+                    let b_base = r * n + j;
+                    let bj = &b_data[b_base..b_base + 8];
+                    for c in 0..8 {
+                        let bv = bj[c];
+                        c0[c] = fma_f64(a0, bv, c0[c]);
+                        c1[c] = fma_f64(a1, bv, c1[c]);
+                        c2[c] = fma_f64(a2, bv, c2[c]);
+                        c3[c] = fma_f64(a3, bv, c3[c]);
+                    }
+                }
+                for c in 0..8 {
+                    band_out[o0 + j + c] += c0[c];
+                    band_out[o1 + j + c] += c1[c];
+                    band_out[o2 + j + c] += c2[c];
+                    band_out[o3 + j + c] += c3[c];
+                }
+                j += 8;
+            }
+            if j < n {
+                let tail_len = n - j;
+                let mut c0 = [0.0_f64; 8];
+                let mut c1 = [0.0_f64; 8];
+                let mut c2 = [0.0_f64; 8];
+                let mut c3 = [0.0_f64; 8];
+                for r in r0..r_end {
+                    let a_base = r * m + i;
+                    let a0 = a_data[a_base];
+                    let a1 = a_data[a_base + 1];
+                    let a2 = a_data[a_base + 2];
+                    let a3 = a_data[a_base + 3];
+                    let bj = &b_data[r * n + j..r * n + n];
+                    for (c, &bv) in bj.iter().enumerate() {
+                        c0[c] = fma_f64(a0, bv, c0[c]);
+                        c1[c] = fma_f64(a1, bv, c1[c]);
+                        c2[c] = fma_f64(a2, bv, c2[c]);
+                        c3[c] = fma_f64(a3, bv, c3[c]);
+                    }
+                }
+                for c in 0..tail_len {
+                    band_out[o0 + j + c] += c0[c];
+                    band_out[o1 + j + c] += c1[c];
+                    band_out[o2 + j + c] += c2[c];
+                    band_out[o3 + j + c] += c3[c];
+                }
+            }
+            i += 4;
+        }
+        while i < row_end {
             let local_i = i - row_start;
             let out_row = &mut band_out[local_i * n..(local_i + 1) * n];
-            axpy4_rows_unrolled4(out_row, a0[i], b0, a1[i], b1, a2[i], b2, a3[i], b3);
-        }
-        r += 4;
-    }
-    while r < t {
-        let a_row = &a_data[r * m..(r + 1) * m];
-        let b_row = &b_data[r * n..(r + 1) * n];
-        for (local_i, &ai) in a_row[row_start..row_end].iter().enumerate() {
-            if ai != 0.0 {
-                let out_row = &mut band_out[local_i * n..(local_i + 1) * n];
-                axpy_unrolled4(out_row, ai, b_row);
+            let mut r = r0;
+            while r + 4 <= r_end {
+                let b0 = &b_data[r * n..(r + 1) * n];
+                let b1 = &b_data[(r + 1) * n..(r + 2) * n];
+                let b2 = &b_data[(r + 2) * n..(r + 3) * n];
+                let b3 = &b_data[(r + 3) * n..(r + 4) * n];
+                axpy4_rows_unrolled4(
+                    out_row,
+                    a_data[r * m + i],
+                    b0,
+                    a_data[(r + 1) * m + i],
+                    b1,
+                    a_data[(r + 2) * m + i],
+                    b2,
+                    a_data[(r + 3) * m + i],
+                    b3,
+                );
+                r += 4;
             }
+            while r < r_end {
+                let ai = a_data[r * m + i];
+                if ai != 0.0 {
+                    axpy_unrolled4(out_row, ai, &b_data[r * n..(r + 1) * n]);
+                }
+                r += 1;
+            }
+            i += 1;
         }
-        r += 1;
+        r0 = r_end;
+    }
+}
+
+/// Cache-blocked GotoBLAS-ordered 4x8 register-tiled upper-triangle accumulator
+/// `band_out += (A^T * B)[i, j]` for `i in row_start..row_end` and `j in i..n`
+/// (`A` and `B` are `t x n`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accumulate_transpose_mul_upper_band(
+    a_data: &[f64],
+    b_data: &[f64],
+    t: usize,
+    n: usize,
+    row_start: usize,
+    row_end: usize,
+    band_out: &mut [f64],
+) {
+    const KC: usize = 64;
+    const NC: usize = 64;
+    let mut r0 = 0_usize;
+    while r0 < t {
+        let r_end = (r0 + KC).min(t);
+        let a_rows = &a_data[r0 * n..r_end * n];
+        let b_rows = &b_data[r0 * n..r_end * n];
+        let mut j0 = row_start;
+        while j0 < n {
+            let j_end = (j0 + NC).min(n);
+            let mut i = row_start;
+            while i + 4 <= row_end && i < j_end {
+                let li = i - row_start;
+                let o0 = li * n;
+                let o1 = (li + 1) * n;
+                let o2 = (li + 2) * n;
+                let o3 = (li + 3) * n;
+
+                // Diagonal 4x4 block (only when diagonal falls inside [j0, j_end))
+                if i >= j0 && i < j_end {
+                    let mut c0 = [0.0_f64; 4];
+                    let mut c1 = [0.0_f64; 4];
+                    let mut c2 = [0.0_f64; 4];
+                    let mut c3 = [0.0_f64; 4];
+                    for (ar, br) in a_rows.chunks_exact(n).zip(b_rows.chunks_exact(n)) {
+                        let a0 = ar[i];
+                        let a1 = ar[i + 1];
+                        let a2 = ar[i + 2];
+                        let a3 = ar[i + 3];
+                        let b0 = br[i];
+                        let b1 = br[i + 1];
+                        let b2 = br[i + 2];
+                        let b3 = br[i + 3];
+                        c0[0] = fma_f64(a0, b0, c0[0]);
+                        c0[1] = fma_f64(a0, b1, c0[1]);
+                        c0[2] = fma_f64(a0, b2, c0[2]);
+                        c0[3] = fma_f64(a0, b3, c0[3]);
+                        c1[1] = fma_f64(a1, b1, c1[1]);
+                        c1[2] = fma_f64(a1, b2, c1[2]);
+                        c1[3] = fma_f64(a1, b3, c1[3]);
+                        c2[2] = fma_f64(a2, b2, c2[2]);
+                        c2[3] = fma_f64(a2, b3, c2[3]);
+                        c3[3] = fma_f64(a3, b3, c3[3]);
+                    }
+                    band_out[o0 + i] += c0[0];
+                    band_out[o0 + i + 1] += c0[1];
+                    band_out[o0 + i + 2] += c0[2];
+                    band_out[o0 + i + 3] += c0[3];
+                    band_out[o1 + i + 1] += c1[1];
+                    band_out[o1 + i + 2] += c1[2];
+                    band_out[o1 + i + 3] += c1[3];
+                    band_out[o2 + i + 2] += c2[2];
+                    band_out[o2 + i + 3] += c2[3];
+                    band_out[o3 + i + 3] += c3[3];
+                }
+
+                // Strictly upper-triangular 4x8 panels inside [max(j0, i + 4), j_end)
+                let mut j = j0.max(i + 4);
+                while j + 8 <= j_end {
+                    let mut c0 = [0.0_f64; 8];
+                    let mut c1 = [0.0_f64; 8];
+                    let mut c2 = [0.0_f64; 8];
+                    let mut c3 = [0.0_f64; 8];
+                    for (ar, br) in a_rows.chunks_exact(n).zip(b_rows.chunks_exact(n)) {
+                        let a0 = ar[i];
+                        let a1 = ar[i + 1];
+                        let a2 = ar[i + 2];
+                        let a3 = ar[i + 3];
+                        let bj = &br[j..j + 8];
+                        for c in 0..8 {
+                            let bv = bj[c];
+                            c0[c] = fma_f64(a0, bv, c0[c]);
+                            c1[c] = fma_f64(a1, bv, c1[c]);
+                            c2[c] = fma_f64(a2, bv, c2[c]);
+                            c3[c] = fma_f64(a3, bv, c3[c]);
+                        }
+                    }
+                    for c in 0..8 {
+                        band_out[o0 + j + c] += c0[c];
+                        band_out[o1 + j + c] += c1[c];
+                        band_out[o2 + j + c] += c2[c];
+                        band_out[o3 + j + c] += c3[c];
+                    }
+                    j += 8;
+                }
+                if j < j_end {
+                    let tail_len = j_end - j;
+                    let mut c0 = [0.0_f64; 8];
+                    let mut c1 = [0.0_f64; 8];
+                    let mut c2 = [0.0_f64; 8];
+                    let mut c3 = [0.0_f64; 8];
+                    for (ar, br) in a_rows.chunks_exact(n).zip(b_rows.chunks_exact(n)) {
+                        let a0 = ar[i];
+                        let a1 = ar[i + 1];
+                        let a2 = ar[i + 2];
+                        let a3 = ar[i + 3];
+                        let bj = &br[j..j_end];
+                        for (c, &bv) in bj.iter().enumerate() {
+                            c0[c] = fma_f64(a0, bv, c0[c]);
+                            c1[c] = fma_f64(a1, bv, c1[c]);
+                            c2[c] = fma_f64(a2, bv, c2[c]);
+                            c3[c] = fma_f64(a3, bv, c3[c]);
+                        }
+                    }
+                    for c in 0..tail_len {
+                        band_out[o0 + j + c] += c0[c];
+                        band_out[o1 + j + c] += c1[c];
+                        band_out[o2 + j + c] += c2[c];
+                        band_out[o3 + j + c] += c3[c];
+                    }
+                }
+                i += 4;
+            }
+            while i < row_end {
+                let col_start = j0.max(i);
+                if col_start < j_end {
+                    let local_i = i - row_start;
+                    let out_row = &mut band_out[local_i * n + col_start..local_i * n + j_end];
+                    for (ar, br) in a_rows.chunks_exact(n).zip(b_rows.chunks_exact(n)) {
+                        let ai = ar[i];
+                        if ai != 0.0 {
+                            axpy_unrolled4(out_row, ai, &br[col_start..j_end]);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            j0 = j_end;
+        }
+        r0 = r_end;
     }
 }
 
 /// Fast 4x-unrolled inner product `sum_i a[i] * b[i]` with four independent
-/// accumulator lanes for NEON / AVX2 auto-vectorization and pairwise error reduction.
+/// FMA-friendly accumulator lanes for NEON / AVX2 auto-vectorization and pairwise error reduction.
 #[inline(always)]
 pub(crate) fn dot_unrolled4(a: &[f64], b: &[f64]) -> f64 {
     debug_assert_eq!(a.len(), b.len());
@@ -680,14 +1163,14 @@ pub(crate) fn dot_unrolled4(a: &[f64], b: &[f64]) -> f64 {
     let (a_chunks, a_rem) = a.as_chunks::<4>();
     let (b_chunks, b_rem) = b.as_chunks::<4>();
     for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
-        acc0 += ac[0] * bc[0];
-        acc1 += ac[1] * bc[1];
-        acc2 += ac[2] * bc[2];
-        acc3 += ac[3] * bc[3];
+        acc0 = fma_f64(ac[0], bc[0], acc0);
+        acc1 = fma_f64(ac[1], bc[1], acc1);
+        acc2 = fma_f64(ac[2], bc[2], acc2);
+        acc3 = fma_f64(ac[3], bc[3], acc3);
     }
     let mut rem = 0.0_f64;
     for (&av, &bv) in a_rem.iter().zip(b_rem.iter()) {
-        rem += av * bv;
+        rem = fma_f64(av, bv, rem);
     }
     ((acc0 + acc1) + (acc2 + acc3)) + rem
 }
@@ -707,15 +1190,15 @@ pub(crate) fn sq_dist_unrolled4(a: &[f64], b: &[f64]) -> f64 {
         let d1 = ac[1] - bc[1];
         let d2 = ac[2] - bc[2];
         let d3 = ac[3] - bc[3];
-        acc0 += d0 * d0;
-        acc1 += d1 * d1;
-        acc2 += d2 * d2;
-        acc3 += d3 * d3;
+        acc0 = fma_f64(d0, d0, acc0);
+        acc1 = fma_f64(d1, d1, acc1);
+        acc2 = fma_f64(d2, d2, acc2);
+        acc3 = fma_f64(d3, d3, acc3);
     }
     let mut rem = 0.0_f64;
     for (&av, &bv) in a_rem.iter().zip(b_rem.iter()) {
         let d = av - bv;
-        rem += d * d;
+        rem = fma_f64(d, d, rem);
     }
     ((acc0 + acc1) + (acc2 + acc3)) + rem
 }
@@ -727,13 +1210,13 @@ pub(crate) fn axpy_unrolled4(y: &mut [f64], alpha: f64, x: &[f64]) {
     let (y_chunks, y_rem) = y.as_chunks_mut::<4>();
     let (x_chunks, x_rem) = x.as_chunks::<4>();
     for (yc, xc) in y_chunks.iter_mut().zip(x_chunks.iter()) {
-        yc[0] += alpha * xc[0];
-        yc[1] += alpha * xc[1];
-        yc[2] += alpha * xc[2];
-        yc[3] += alpha * xc[3];
+        yc[0] = fma_f64(alpha, xc[0], yc[0]);
+        yc[1] = fma_f64(alpha, xc[1], yc[1]);
+        yc[2] = fma_f64(alpha, xc[2], yc[2]);
+        yc[3] = fma_f64(alpha, xc[3], yc[3]);
     }
     for (yv, &xv) in y_rem.iter_mut().zip(x_rem.iter()) {
-        *yv += alpha * xv;
+        *yv = fma_f64(alpha, xv, *yv);
     }
 }
 
@@ -766,13 +1249,33 @@ pub(crate) fn axpy4_rows_unrolled4(
         .zip(c1.iter())
         .zip(c2.iter().zip(c3.iter()))
     {
-        yv[0] += (a0 * v0[0] + a1 * v1[0]) + (a2 * v2[0] + a3 * v3[0]);
-        yv[1] += (a0 * v0[1] + a1 * v1[1]) + (a2 * v2[1] + a3 * v3[1]);
-        yv[2] += (a0 * v0[2] + a1 * v1[2]) + (a2 * v2[2] + a3 * v3[2]);
-        yv[3] += (a0 * v0[3] + a1 * v1[3]) + (a2 * v2[3] + a3 * v3[3]);
+        yv[0] = fma_f64(
+            a3,
+            v3[0],
+            fma_f64(a2, v2[0], fma_f64(a1, v1[0], fma_f64(a0, v0[0], yv[0]))),
+        );
+        yv[1] = fma_f64(
+            a3,
+            v3[1],
+            fma_f64(a2, v2[1], fma_f64(a1, v1[1], fma_f64(a0, v0[1], yv[1]))),
+        );
+        yv[2] = fma_f64(
+            a3,
+            v3[2],
+            fma_f64(a2, v2[2], fma_f64(a1, v1[2], fma_f64(a0, v0[2], yv[2]))),
+        );
+        yv[3] = fma_f64(
+            a3,
+            v3[3],
+            fma_f64(a2, v2[3], fma_f64(a1, v1[3], fma_f64(a0, v0[3], yv[3]))),
+        );
     }
     for j in 0..yr.len() {
-        yr[j] += (a0 * r0[j] + a1 * r1[j]) + (a2 * r2[j] + a3 * r3[j]);
+        yr[j] = fma_f64(
+            a3,
+            r3[j],
+            fma_f64(a2, r2[j], fma_f64(a1, r1[j], fma_f64(a0, r0[j], yr[j]))),
+        );
     }
 }
 
@@ -1040,32 +1543,153 @@ pub fn log_sum_exp(values: &[f64]) -> Result<f64> {
     Ok(max_v + sum.total().ln())
 }
 
-/// Allocation-free Cholesky factorization `A = L * L^T` writing lower-triangular `L`
-/// into pre-allocated `l` (`len == n * n`, zeroed on strict upper triangle).
+/// Allocation-free cache-blocked Cholesky factorization `A = L * L^T` writing
+/// lower-triangular `L` into pre-allocated `l` (`len == n * n`, zeroed on strict upper triangle).
+/// Uses 4-row unrolled panel factorization and cache-blocked right-looking rank-`NB`
+/// updates (`NB = 32`) with 4x8 FMA accumulators for high L1/L2 reuse.
 pub(crate) fn cholesky_factor_into(a: &[f64], l: &mut [f64], n: usize) -> Result<()> {
     debug_assert_eq!(a.len(), n * n);
     debug_assert_eq!(l.len(), n * n);
-    l.fill(0.0);
-    for j in 0..n {
-        let row_j = j * n;
-        let sum_sq = dot_unrolled4(&l[row_j..row_j + j], &l[row_j..row_j + j]);
-        let diag = a[row_j + j] - sum_sq;
-        if !diag.is_finite() || diag <= 0.0 {
-            return Err(KellyError::NotPositiveDefinite {
-                context: "Cholesky::factor",
-                pivot_index: j,
-                pivot_value: diag,
-            });
+    const NB: usize = 32;
+
+    // Copy lower triangle of symmetrized A into L and zero strict upper triangle
+    for i in 0..n {
+        let row_i = i * n;
+        for j in 0..i {
+            l[row_i + j] = 0.5 * (a[row_i + j] + a[j * n + i]);
         }
-        let ljj = diag.sqrt();
-        l[row_j + j] = ljj;
-        let inv_ljj = 1.0 / ljj;
-        for i in (j + 1)..n {
-            let row_i = i * n;
-            let dot = dot_unrolled4(&l[row_i..row_i + j], &l[row_j..row_j + j]);
-            let aij = 0.5 * (a[row_i + j] + a[row_j + i]);
-            l[row_i + j] = (aij - dot) * inv_ljj;
+        l[row_i + i] = a[row_i + i];
+        l[row_i + i + 1..row_i + n].fill(0.0);
+    }
+
+    let mut b0 = 0_usize;
+    while b0 < n {
+        let b_end = (b0 + NB).min(n);
+
+        // 1. Factor diagonal panel [b0..b_end, b0..b_end] and solve column panel below
+        for j in b0..b_end {
+            let row_j = j * n;
+            let lj_panel = &l[row_j + b0..row_j + j];
+            let diag = l[row_j + j] - dot_unrolled4(lj_panel, lj_panel);
+            if !diag.is_finite() || diag <= 0.0 {
+                return Err(KellyError::NotPositiveDefinite {
+                    context: "Cholesky::factor",
+                    pivot_index: j,
+                    pivot_value: diag,
+                });
+            }
+            let ljj = diag.sqrt();
+            l[row_j + j] = ljj;
+            let inv_ljj = 1.0 / ljj;
+
+            let mut i = j + 1;
+            while i + 4 <= n {
+                let r0 = i * n;
+                let r1 = (i + 1) * n;
+                let r2 = (i + 2) * n;
+                let r3 = (i + 3) * n;
+                let mut s0 = 0.0_f64;
+                let mut s1 = 0.0_f64;
+                let mut s2 = 0.0_f64;
+                let mut s3 = 0.0_f64;
+                for k in b0..j {
+                    let ljk = l[row_j + k];
+                    s0 = fma_f64(l[r0 + k], ljk, s0);
+                    s1 = fma_f64(l[r1 + k], ljk, s1);
+                    s2 = fma_f64(l[r2 + k], ljk, s2);
+                    s3 = fma_f64(l[r3 + k], ljk, s3);
+                }
+                l[r0 + j] = (l[r0 + j] - s0) * inv_ljj;
+                l[r1 + j] = (l[r1 + j] - s1) * inv_ljj;
+                l[r2 + j] = (l[r2 + j] - s2) * inv_ljj;
+                l[r3 + j] = (l[r3 + j] - s3) * inv_ljj;
+                i += 4;
+            }
+            while i < n {
+                let row_i = i * n;
+                let dot = dot_unrolled4(&l[row_i + b0..row_i + j], &l[row_j + b0..row_j + j]);
+                l[row_i + j] = (l[row_i + j] - dot) * inv_ljj;
+                i += 1;
+            }
         }
+
+        // 2. Trailing symmetric rank-NB update on lower triangle of [b_end..n, b_end..n]:
+        //    L[i, j] -= sum_{k in b0..b_end} L[i, k] * L[j, k]  (for i >= j >= b_end)
+        let k_len = b_end - b0;
+        let mut i = b_end;
+        while i + 4 <= n {
+            let r0 = i * n;
+            let r1 = (i + 1) * n;
+            let r2 = (i + 2) * n;
+            let r3 = (i + 3) * n;
+            let mut j = b_end;
+            while j + 4 <= i {
+                let mut s0 = [0.0_f64; 4];
+                let mut s1 = [0.0_f64; 4];
+                let mut s2 = [0.0_f64; 4];
+                let mut s3 = [0.0_f64; 4];
+                let jr0 = j * n + b0;
+                let jr1 = (j + 1) * n + b0;
+                let jr2 = (j + 2) * n + b0;
+                let jr3 = (j + 3) * n + b0;
+                for k in 0..k_len {
+                    let a0 = l[r0 + b0 + k];
+                    let a1 = l[r1 + b0 + k];
+                    let a2 = l[r2 + b0 + k];
+                    let a3 = l[r3 + b0 + k];
+                    let b_v0 = l[jr0 + k];
+                    let b_v1 = l[jr1 + k];
+                    let b_v2 = l[jr2 + k];
+                    let b_v3 = l[jr3 + k];
+                    s0[0] = fma_f64(a0, b_v0, s0[0]);
+                    s0[1] = fma_f64(a0, b_v1, s0[1]);
+                    s0[2] = fma_f64(a0, b_v2, s0[2]);
+                    s0[3] = fma_f64(a0, b_v3, s0[3]);
+                    s1[0] = fma_f64(a1, b_v0, s1[0]);
+                    s1[1] = fma_f64(a1, b_v1, s1[1]);
+                    s1[2] = fma_f64(a1, b_v2, s1[2]);
+                    s1[3] = fma_f64(a1, b_v3, s1[3]);
+                    s2[0] = fma_f64(a2, b_v0, s2[0]);
+                    s2[1] = fma_f64(a2, b_v1, s2[1]);
+                    s2[2] = fma_f64(a2, b_v2, s2[2]);
+                    s2[3] = fma_f64(a2, b_v3, s2[3]);
+                    s3[0] = fma_f64(a3, b_v0, s3[0]);
+                    s3[1] = fma_f64(a3, b_v1, s3[1]);
+                    s3[2] = fma_f64(a3, b_v2, s3[2]);
+                    s3[3] = fma_f64(a3, b_v3, s3[3]);
+                }
+                for c in 0..4 {
+                    l[r0 + j + c] -= s0[c];
+                    l[r1 + j + c] -= s1[c];
+                    l[r2 + j + c] -= s2[c];
+                    l[r3 + j + c] -= s3[c];
+                }
+                j += 4;
+            }
+            // Diagonal / tail columns of this 4-row strip
+            for jj in j..i + 4 {
+                let rj = jj * n + b0;
+                let max_row = 4_usize;
+                for off in 0..max_row {
+                    if i + off >= jj {
+                        let ri = (i + off) * n + b0;
+                        l[(i + off) * n + jj] -=
+                            dot_unrolled4(&l[ri..ri + k_len], &l[rj..rj + k_len]);
+                    }
+                }
+            }
+            i += 4;
+        }
+        while i < n {
+            let ri = i * n + b0;
+            for j in b_end..=i {
+                let rj = j * n + b0;
+                l[i * n + j] -= dot_unrolled4(&l[ri..ri + k_len], &l[rj..rj + k_len]);
+            }
+            i += 1;
+        }
+
+        b0 = b_end;
     }
     Ok(())
 }

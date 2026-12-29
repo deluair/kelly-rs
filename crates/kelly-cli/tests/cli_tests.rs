@@ -221,6 +221,10 @@ fn cli_bench_command_reports_cold_and_warm_timings() {
     let json_text = fs::read_to_string(&out_json).expect("read bench.json");
     assert!(json_text.contains(r#""command": "bench""#));
     assert!(json_text.contains(r#""runs": 2"#));
+    assert!(json_text.contains(r#""scale_ms_median":"#));
+    assert!(json_text.contains(r#""threads_scaling":"#));
+    assert!(json_text.contains(r#""threads_1_ms":"#));
+    assert!(json_text.contains(r#""threads_n_ms":"#));
     assert!(json_text.contains(r#""cold_end_to_end_ms":"#));
     assert!(json_text.contains(r#""median_end_to_end_ms":"#));
     assert!(json_text.contains(r#""median_compute_ms":"#));

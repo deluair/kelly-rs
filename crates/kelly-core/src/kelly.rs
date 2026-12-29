@@ -7,14 +7,14 @@
 
 use std::thread;
 
-use crate::covariance::{sample_covariance, DofConvention};
 use crate::error::{KellyError, Result};
 use crate::linalg::{
-    axpy4_rows_unrolled4, axpy_unrolled4, cholesky_factor_into, cholesky_solve_into, dot_product,
-    dot_unrolled4, mat_vec_raw, project_box, project_box_capped_simplex,
-    project_box_capped_simplex_into, project_box_into, project_box_simplex,
-    project_box_simplex_into, resolve_thread_count, split_upper_triangle_bands, sym_quad_form_raw,
-    validate_finite_slice, Cholesky, Matrix, NeumaierSum, ProjectionWorkspace,
+    accumulate_weighted_gram_band, axpy4_rows_unrolled4, axpy_unrolled4, cholesky_factor_into,
+    cholesky_solve_into, dot_compensated_unrolled4, dot_product, dot_unrolled4, mat_vec_raw,
+    project_box, project_box_capped_simplex, project_box_capped_simplex_into, project_box_into,
+    project_box_simplex, project_box_simplex_into, resolve_thread_count,
+    split_upper_triangle_bands, sym_quad_form_raw, validate_finite_slice, Cholesky, Matrix,
+    NeumaierSum, ProjectionWorkspace,
 };
 
 /// Growth objective maximized by the Kelly solver.
@@ -1085,58 +1085,6 @@ fn find_solvent_initial_point(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn accumulate_empirical_hessian_band(
-    ex_slice: &[f64],
-    h_coefs: &[f64],
-    t: usize,
-    n: usize,
-    row_start: usize,
-    row_end: usize,
-    band_out: &mut [f64],
-) {
-    let mut r = 0_usize;
-    while r + 4 <= t {
-        let r0 = &ex_slice[r * n..(r + 1) * n];
-        let r1 = &ex_slice[(r + 1) * n..(r + 2) * n];
-        let r2 = &ex_slice[(r + 2) * n..(r + 3) * n];
-        let r3 = &ex_slice[(r + 3) * n..(r + 4) * n];
-        let hc0 = h_coefs[r];
-        let hc1 = h_coefs[r + 1];
-        let hc2 = h_coefs[r + 2];
-        let hc3 = h_coefs[r + 3];
-        for i in row_start..row_end {
-            let local_i = i - row_start;
-            let h_row = &mut band_out[local_i * n + i..(local_i + 1) * n];
-            axpy4_rows_unrolled4(
-                h_row,
-                hc0 * r0[i],
-                &r0[i..],
-                hc1 * r1[i],
-                &r1[i..],
-                hc2 * r2[i],
-                &r2[i..],
-                hc3 * r3[i],
-                &r3[i..],
-            );
-        }
-        r += 4;
-    }
-    while r < t {
-        let r_row = &ex_slice[r * n..(r + 1) * n];
-        let hc = h_coefs[r];
-        for i in row_start..row_end {
-            let hi = hc * r_row[i];
-            if hi != 0.0 {
-                let local_i = i - row_start;
-                let h_row = &mut band_out[local_i * n + i..(local_i + 1) * n];
-                axpy_unrolled4(h_row, hi, &r_row[i..]);
-            }
-        }
-        r += 1;
-    }
-}
-
 /// Solves multi-asset Fractional Kelly directly on the empirical return panel `R (T x N)`
 /// using exact empirical log-growth / CRRA Projected Newton optimization.
 pub fn solve_kelly_empirical(
@@ -1240,7 +1188,7 @@ pub fn solve_kelly_empirical_parallel(
             *dv = sv - rf_t;
         }
     }
-    let excess_returns = Matrix::new(t, n, excess_data)?;
+    let excess_returns = Matrix::from_vec_unchecked_finite(t, n, excess_data);
     let ex_slice = excess_returns.as_slice();
 
     let mut ws = KellyNewtonWorkspace::new(n);
@@ -1418,14 +1366,14 @@ pub fn solve_kelly_empirical_parallel(
         };
 
         let work = t.saturating_mul(k).saturating_mul(k);
-        let hess_threads = if work >= 1_500_000 {
+        let hess_threads = if work >= 25_000_000 {
             resolve_thread_count(n_threads, k)
         } else {
             1
         };
 
         if hess_threads <= 1 {
-            accumulate_empirical_hessian_band(mat_slice, hc_ref, t, stride, 0, k, sub_out);
+            accumulate_weighted_gram_band(mat_slice, Some(hc_ref), t, stride, 0, k, sub_out);
         } else {
             let bands = split_upper_triangle_bands(k, hess_threads);
             thread::scope(|s| {
@@ -1435,8 +1383,14 @@ pub fn solve_kelly_empirical_parallel(
                     let (band_out, next_rest) = rest.split_at_mut(band_len);
                     rest = next_rest;
                     s.spawn(move || {
-                        accumulate_empirical_hessian_band(
-                            mat_slice, hc_ref, t, stride, row_start, row_end, band_out,
+                        accumulate_weighted_gram_band(
+                            mat_slice,
+                            Some(hc_ref),
+                            t,
+                            stride,
+                            row_start,
+                            row_end,
+                            band_out,
                         );
                     });
                 }
@@ -1514,53 +1468,34 @@ fn build_empirical_result(
     }
     let cash_weight = 1.0 - w_sum.total();
 
-    // Compute portfolio arithmetic mean and volatility from sample covariance
-    let sample_est = sample_covariance(returns, DofConvention::Unbiased);
-    let (portfolio_mean, portfolio_volatility, quadratic_log_growth, sharpe_ratio) =
-        match sample_est {
-            Ok(est) => {
-                let mu_excess: Vec<f64> = est.mean.iter().map(|&m| m - avg_rf).collect();
-                let ex_mean = dot_product(&weights, &mu_excess)?;
-                let p_mean = avg_rf + ex_mean;
-                let var_p = est.covariance.quad_form(&weights)?.max(0.0);
-                let p_vol = var_p.sqrt();
-                let quad_g = p_mean - 0.5 * var_p;
-                let sr = if p_vol > 0.0 { ex_mean / p_vol } else { 0.0 };
-                (p_mean, p_vol, quad_g, sr)
-            }
-            Err(_) => {
-                // Fallback if an asset has zero variance: compute directly on realized portfolio returns
-                let raw = returns.as_slice();
-                let n = returns.ncols();
-                let mut port_rets = Vec::with_capacity(t);
-                let mut mean_acc = NeumaierSum::new();
-                for row in 0..t {
-                    let rf_t = rf_vec[row];
-                    let mut dot = 0.0_f64;
-                    for col in 0..n {
-                        dot += weights[col] * (raw[row * n + col] - rf_t);
-                    }
-                    let rp = rf_t + dot;
-                    port_rets.push(rp);
-                    mean_acc.add(rp);
-                }
-                let p_mean = mean_acc.total() / (t as f64);
-                let mut var_acc = NeumaierSum::new();
-                for &rp in &port_rets {
-                    let d = rp - p_mean;
-                    var_acc.add(d * d);
-                }
-                let var_p = var_acc.total() / ((t - 1) as f64);
-                let p_vol = var_p.max(0.0).sqrt();
-                let quad_g = p_mean - 0.5 * var_p;
-                let sr = if p_vol > 0.0 {
-                    (p_mean - avg_rf) / p_vol
-                } else {
-                    0.0
-                };
-                (p_mean, p_vol, quad_g, sr)
-            }
-        };
+    // Compute portfolio arithmetic mean and volatility directly in O(T * N)
+    // (mathematically identical to w^T * mu and sqrt(w^T * S_unbiased * w), avoiding
+    // an entire O(T * N^2) sample covariance factorization).
+    let raw = returns.as_slice();
+    let n = returns.ncols();
+    let mut port_rets = Vec::with_capacity(t);
+    let mut mean_acc = NeumaierSum::new();
+    for row in 0..t {
+        let rf_t = rf_vec[row];
+        let r_row = &raw[row * n..(row + 1) * n];
+        let rp = cash_weight * rf_t + dot_compensated_unrolled4(&weights, r_row);
+        port_rets.push(rp);
+        mean_acc.add(rp);
+    }
+    let portfolio_mean = mean_acc.total() / (t as f64);
+    let mut var_acc = NeumaierSum::new();
+    for &rp in &port_rets {
+        let d = rp - portfolio_mean;
+        var_acc.add(d * d);
+    }
+    let var_p = (var_acc.total() / ((t - 1) as f64)).max(0.0);
+    let portfolio_volatility = var_p.sqrt();
+    let quadratic_log_growth = portfolio_mean - 0.5 * var_p;
+    let sharpe_ratio = if portfolio_volatility > 0.0 {
+        (portfolio_mean - avg_rf) / portfolio_volatility
+    } else {
+        0.0
+    };
 
     let (active_lower_count, active_upper_count) = count_active_bounds(&weights, constraints);
 

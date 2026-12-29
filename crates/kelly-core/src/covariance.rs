@@ -4,8 +4,35 @@
 //! See `docs/MATH_SPEC.md` Section 2 for exact finite-sample formulas and
 //! degrees-of-freedom conventions.
 
+use std::thread;
+
 use crate::error::{KellyError, Result};
-use crate::linalg::{axpy_unrolled4, dot_unrolled4, Matrix, NeumaierSum};
+use crate::linalg::{
+    accumulate_gram_band, accumulate_transpose_mul_upper_band, axpy_unrolled4, dot_unrolled4,
+    resolve_thread_count, split_upper_triangle_bands, Matrix, NeumaierSum,
+};
+
+/// Reusable scratch buffers for allocation-free repeated covariance estimation
+/// (e.g., across walk-forward backtest folds).
+#[derive(Debug, Default)]
+pub(crate) struct CovWorkspace {
+    mean_acc: Vec<NeumaierSum>,
+    mean: Vec<f64>,
+    centered: Vec<f64>,
+    y_mat: Vec<f64>,
+    z_mat: Vec<f64>,
+    s_buf: Vec<f64>,
+    yty_buf: Vec<f64>,
+    ztx_buf: Vec<f64>,
+    xtz_buf: Vec<f64>,
+    s_sqrt: Vec<f64>,
+}
+
+impl CovWorkspace {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
 
 /// Degrees-of-freedom convention for sample covariance estimation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,9 +187,7 @@ pub fn covariance_to_correlation(covariance: &Matrix) -> Result<(Matrix, Vec<f64
     Ok((Matrix::new(n, n, corr)?, vols))
 }
 
-fn center_returns(returns: &Matrix) -> Result<(Vec<f64>, Matrix)> {
-    let t = returns.nrows();
-    let n = returns.ncols();
+fn center_returns_into(raw: &[f64], t: usize, n: usize, ws: &mut CovWorkspace) -> Result<()> {
     if t == 0 || n == 0 {
         return Err(KellyError::EmptyInput {
             context: "covariance::center_returns",
@@ -175,9 +200,22 @@ fn center_returns(returns: &Matrix) -> Result<(Vec<f64>, Matrix)> {
             actual: t,
         });
     }
-    let mean = sample_mean(returns)?;
-    let raw = returns.as_slice();
-    let mut centered = vec![0.0_f64; t * n];
+    ws.mean_acc.clear();
+    ws.mean_acc.resize(n, NeumaierSum::new());
+    for row in 0..t {
+        let slice = &raw[row * n..(row + 1) * n];
+        for (acc, &v) in ws.mean_acc.iter_mut().zip(slice.iter()) {
+            acc.add(v);
+        }
+    }
+    let inv_t = 1.0 / (t as f64);
+    ws.mean.clear();
+    ws.mean
+        .extend(ws.mean_acc.iter().map(|a| a.total() * inv_t));
+
+    ws.centered.resize(t * n, 0.0);
+    let mean = &ws.mean;
+    let centered = &mut ws.centered[..t * n];
     for row in 0..t {
         let r_slice = &raw[row * n..(row + 1) * n];
         let c_slice = &mut centered[row * n..(row + 1) * n];
@@ -198,7 +236,62 @@ fn center_returns(returns: &Matrix) -> Result<(Vec<f64>, Matrix)> {
             *cv = rv - mv;
         }
     }
-    Ok((mean, Matrix::new(t, n, centered)?))
+    Ok(())
+}
+
+fn center_returns(returns: &Matrix) -> Result<(Vec<f64>, Matrix)> {
+    let mut ws = CovWorkspace::new();
+    let t = returns.nrows();
+    let n = returns.ncols();
+    center_returns_into(returns.as_slice(), t, n, &mut ws)?;
+    Ok((
+        ws.mean,
+        Matrix::from_vec_unchecked_finite(t, n, ws.centered),
+    ))
+}
+
+fn scaled_gram_raw(
+    centered: &[f64],
+    t: usize,
+    n: usize,
+    divisor: f64,
+    n_threads: Option<usize>,
+) -> Result<Matrix> {
+    let mut gram = vec![0.0_f64; n * n];
+    let work = t.saturating_mul(n).saturating_mul(n);
+    let threads = if work >= 4_000_000 {
+        resolve_thread_count(n_threads, n)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        crate::linalg::accumulate_gram_band(centered, t, n, 0, n, &mut gram);
+    } else {
+        let bands = split_upper_triangle_bands(n, threads);
+        thread::scope(|s| {
+            let mut rest = gram.as_mut_slice();
+            for &(row_start, row_end) in &bands {
+                let band_len = (row_end - row_start) * n;
+                let (band_out, next_rest) = rest.split_at_mut(band_len);
+                rest = next_rest;
+                s.spawn(move || {
+                    crate::linalg::accumulate_gram_band(
+                        centered, t, n, row_start, row_end, band_out,
+                    );
+                });
+            }
+        });
+    }
+    let inv = 1.0 / divisor;
+    for i in 0..n {
+        gram[i * n + i] *= inv;
+        for j in (i + 1)..n {
+            let v = gram[i * n + j] * inv;
+            gram[i * n + j] = v;
+            gram[j * n + i] = v;
+        }
+    }
+    Matrix::new(n, n, gram)
 }
 
 fn scaled_gram_parallel(
@@ -206,19 +299,13 @@ fn scaled_gram_parallel(
     divisor: f64,
     n_threads: Option<usize>,
 ) -> Result<Matrix> {
-    let mut gram = centered.gram_matrix_parallel(n_threads)?;
-    let inv = 1.0 / divisor;
-    let (chunks, rem) = gram.as_mut_slice().as_chunks_mut::<4>();
-    for c in chunks {
-        c[0] *= inv;
-        c[1] *= inv;
-        c[2] *= inv;
-        c[3] *= inv;
-    }
-    for v in rem {
-        *v *= inv;
-    }
-    Ok(gram)
+    scaled_gram_raw(
+        centered.as_slice(),
+        centered.nrows(),
+        centered.ncols(),
+        divisor,
+        n_threads,
+    )
 }
 
 fn blend_symmetric(target: &[f64], sample: &[f64], n: usize, delta: f64) -> Result<Matrix> {
@@ -243,19 +330,20 @@ pub fn sample_covariance(returns: &Matrix, ddof: DofConvention) -> Result<Covari
     sample_covariance_with_threads(returns, ddof, Some(1))
 }
 
-fn sample_covariance_with_threads(
-    returns: &Matrix,
+fn sample_covariance_slice_with_ws(
+    raw: &[f64],
+    t: usize,
+    n: usize,
     ddof: DofConvention,
     n_threads: Option<usize>,
+    ws: &mut CovWorkspace,
 ) -> Result<CovarianceEstimate> {
-    let t = returns.nrows();
-    let n = returns.ncols();
-    let (mean, centered) = center_returns(returns)?;
+    center_returns_into(raw, t, n, ws)?;
     let divisor = (t - ddof.ddof()) as f64;
-    let covariance = scaled_gram_parallel(&centered, divisor, n_threads)?;
+    let covariance = scaled_gram_raw(&ws.centered[..t * n], t, n, divisor, n_threads)?;
     let (correlation, volatilities) = covariance_to_correlation(&covariance)?;
     Ok(CovarianceEstimate {
-        mean,
+        mean: ws.mean.clone(),
         covariance,
         correlation,
         volatilities,
@@ -264,6 +352,22 @@ fn sample_covariance_with_threads(
         n_observations: t,
         n_assets: n,
     })
+}
+
+fn sample_covariance_with_threads(
+    returns: &Matrix,
+    ddof: DofConvention,
+    n_threads: Option<usize>,
+) -> Result<CovarianceEstimate> {
+    let mut ws = CovWorkspace::new();
+    sample_covariance_slice_with_ws(
+        returns.as_slice(),
+        returns.nrows(),
+        returns.ncols(),
+        ddof,
+        n_threads,
+        &mut ws,
+    )
 }
 
 /// Estimates exponentially weighted moving covariance with decay `lambda in (0, 1)`.
@@ -464,28 +568,130 @@ pub fn ledoit_wolf_constant_correlation(
     ledoit_wolf_constant_correlation_with_threads(returns, ddof, Some(1))
 }
 
-fn ledoit_wolf_constant_correlation_with_threads(
-    returns: &Matrix,
+fn ledoit_wolf_constant_correlation_slice_with_ws(
+    raw: &[f64],
+    t: usize,
+    n: usize,
     ddof: DofConvention,
     n_threads: Option<usize>,
+    need_diagnostics: bool,
+    ws: &mut CovWorkspace,
 ) -> Result<CovarianceEstimate> {
-    let t = returns.nrows();
-    let n = returns.ncols();
-    let (mean, centered) = center_returns(returns)?;
+    center_returns_into(raw, t, n, ws)?;
     let t_div = (t - ddof.ddof()) as f64;
     let t_f = t as f64;
+    let inv_t_div = 1.0 / t_div;
+    let tn = t * n;
+    let nn = n * n;
 
-    let sample = scaled_gram_parallel(&centered, t_div, n_threads)?;
-    let s_slice = sample.as_slice();
+    // Precompute Y = X^2 and Z = X^3 once into reusable workspace buffers
+    ws.y_mat.resize(tn, 0.0);
+    ws.z_mat.resize(tn, 0.0);
+    {
+        let (x_chunks, x_rem) = ws.centered[..tn].as_chunks::<4>();
+        let (y_chunks, y_rem) = ws.y_mat[..tn].as_chunks_mut::<4>();
+        let (z_chunks, z_rem) = ws.z_mat[..tn].as_chunks_mut::<4>();
+        for ((yc, zc), xc) in y_chunks
+            .iter_mut()
+            .zip(z_chunks.iter_mut())
+            .zip(x_chunks.iter())
+        {
+            let v0 = xc[0] * xc[0];
+            let v1 = xc[1] * xc[1];
+            let v2 = xc[2] * xc[2];
+            let v3 = xc[3] * xc[3];
+            yc[0] = v0;
+            yc[1] = v1;
+            yc[2] = v2;
+            yc[3] = v3;
+            zc[0] = v0 * xc[0];
+            zc[1] = v1 * xc[1];
+            zc[2] = v2 * xc[2];
+            zc[3] = v3 * xc[3];
+        }
+        for ((yv, zv), &xv) in y_rem.iter_mut().zip(z_rem.iter_mut()).zip(x_rem.iter()) {
+            let v2 = xv * xv;
+            *yv = v2;
+            *zv = v2 * xv;
+        }
+    }
 
-    let mut s_sqrt = Vec::with_capacity(n);
+    ws.s_buf.resize(nn, 0.0);
+    ws.yty_buf.resize(nn, 0.0);
+    ws.ztx_buf.resize(nn, 0.0);
+    ws.xtz_buf.resize(nn, 0.0);
+    ws.s_buf[..nn].fill(0.0);
+    ws.yty_buf[..nn].fill(0.0);
+    ws.ztx_buf[..nn].fill(0.0);
+    ws.xtz_buf[..nn].fill(0.0);
+
+    // Single parallel thread::scope with exact triangular load balance across all 4 moments
+    let work = t.saturating_mul(n).saturating_mul(n);
+    let threads = if work >= 4_000_000 {
+        resolve_thread_count(n_threads, n)
+    } else {
+        1
+    };
+    let x_slice = &ws.centered[..tn];
+    let y_slice = &ws.y_mat[..tn];
+    let z_slice = &ws.z_mat[..tn];
+    if threads <= 1 {
+        accumulate_gram_band(x_slice, t, n, 0, n, &mut ws.s_buf[..nn]);
+        accumulate_gram_band(y_slice, t, n, 0, n, &mut ws.yty_buf[..nn]);
+        accumulate_transpose_mul_upper_band(z_slice, x_slice, t, n, 0, n, &mut ws.ztx_buf[..nn]);
+        accumulate_transpose_mul_upper_band(x_slice, z_slice, t, n, 0, n, &mut ws.xtz_buf[..nn]);
+    } else {
+        let bands = split_upper_triangle_bands(n, threads);
+        let s_all = &mut ws.s_buf[..nn];
+        let y_all = &mut ws.yty_buf[..nn];
+        let z_all = &mut ws.ztx_buf[..nn];
+        let xz_all = &mut ws.xtz_buf[..nn];
+        thread::scope(|sc| {
+            let mut s_rest = &mut s_all[..];
+            let mut y_rest = &mut y_all[..];
+            let mut z_rest = &mut z_all[..];
+            let mut xz_rest = &mut xz_all[..];
+            for &(row_start, row_end) in &bands {
+                let band_len = (row_end - row_start) * n;
+                let (sb, sr) = s_rest.split_at_mut(band_len);
+                let (yb, yr) = y_rest.split_at_mut(band_len);
+                let (zb, zr) = z_rest.split_at_mut(band_len);
+                let (xzb, xzr) = xz_rest.split_at_mut(band_len);
+                s_rest = sr;
+                y_rest = yr;
+                z_rest = zr;
+                xz_rest = xzr;
+                sc.spawn(move || {
+                    accumulate_gram_band(x_slice, t, n, row_start, row_end, sb);
+                    accumulate_gram_band(y_slice, t, n, row_start, row_end, yb);
+                    accumulate_transpose_mul_upper_band(
+                        z_slice, x_slice, t, n, row_start, row_end, zb,
+                    );
+                    accumulate_transpose_mul_upper_band(
+                        x_slice, z_slice, t, n, row_start, row_end, xzb,
+                    );
+                });
+            }
+        });
+    }
+
+    // Scale upper triangle of sample covariance S = X^T X / t_div in place
+    let s_slice = &mut ws.s_buf[..nn];
+    ws.s_sqrt.clear();
+    ws.s_sqrt.reserve(n);
     for i in 0..n {
-        let sii = s_slice[i * n + i];
+        let sii = s_slice[i * n + i] * inv_t_div;
+        s_slice[i * n + i] = sii;
         if !sii.is_finite() || sii <= 0.0 {
             return Err(KellyError::ZeroVarianceAsset { asset_index: i });
         }
-        s_sqrt.push(sii.sqrt());
+        ws.s_sqrt.push(sii.sqrt());
+        for j in (i + 1)..n {
+            let idx = i * n + j;
+            s_slice[idx] *= inv_t_div;
+        }
     }
+    let s_sqrt = &ws.s_sqrt;
 
     // Average off-diagonal sample correlation r_bar
     let r_bar = if n == 1 {
@@ -493,97 +699,66 @@ fn ledoit_wolf_constant_correlation_with_threads(
     } else {
         let mut r_sum = NeumaierSum::new();
         for i in 0..n {
+            let si = s_sqrt[i];
             for j in (i + 1)..n {
-                let rij = (s_slice[i * n + j] / (s_sqrt[i] * s_sqrt[j])).clamp(-1.0, 1.0);
+                let rij = (s_slice[i * n + j] / (si * s_sqrt[j])).clamp(-1.0, 1.0);
                 r_sum.add(rij);
             }
         }
         (2.0 * r_sum.total()) / ((n * (n - 1)) as f64)
     };
 
-    // Constant-correlation target F_cc
-    let mut target_data = vec![0.0_f64; n * n];
+    // Constant-correlation target F_cc, gamma_hat, pi_hat, and rho_hat in one upper-triangle sweep
+    let mut target_data = if need_diagnostics {
+        vec![0.0_f64; nn]
+    } else {
+        Vec::new()
+    };
     let mut gamma_acc = NeumaierSum::new();
-    for i in 0..n {
-        target_data[i * n + i] = s_slice[i * n + i];
-        for j in (i + 1)..n {
-            let fij = r_bar * s_sqrt[i] * s_sqrt[j];
-            target_data[i * n + j] = fij;
-            target_data[j * n + i] = fij;
-            let diff = fij - s_slice[i * n + j];
-            gamma_acc.add(2.0 * diff * diff);
-        }
-    }
-    let target = Matrix::new(n, n, target_data)?;
-    let gamma_hat = gamma_acc.total();
-
-    // Y = X^2, Z = X^3 for O(T * N^2) exact computation of pi_hat and rho_hat
-    let x_slice = centered.as_slice();
-    let total_len = x_slice.len();
-    let mut y_data = vec![0.0_f64; total_len];
-    let mut z_data = vec![0.0_f64; total_len];
-    let (x_chunks, x_rem) = x_slice.as_chunks::<4>();
-    let (y_chunks, y_rem) = y_data.as_chunks_mut::<4>();
-    let (z_chunks, z_rem) = z_data.as_chunks_mut::<4>();
-    for ((yc, zc), xc) in y_chunks
-        .iter_mut()
-        .zip(z_chunks.iter_mut())
-        .zip(x_chunks.iter())
-    {
-        let v0 = xc[0] * xc[0];
-        let v1 = xc[1] * xc[1];
-        let v2 = xc[2] * xc[2];
-        let v3 = xc[3] * xc[3];
-        yc[0] = v0;
-        yc[1] = v1;
-        yc[2] = v2;
-        yc[3] = v3;
-        zc[0] = v0 * xc[0];
-        zc[1] = v1 * xc[1];
-        zc[2] = v2 * xc[2];
-        zc[3] = v3 * xc[3];
-    }
-    for ((yv, zv), &xv) in y_rem.iter_mut().zip(z_rem.iter_mut()).zip(x_rem.iter()) {
-        let v2 = xv * xv;
-        *yv = v2;
-        *zv = v2 * xv;
-    }
-    let y_mat = Matrix::new(t, n, y_data)?;
-    let z_mat = Matrix::new(t, n, z_data)?;
-
-    let yty = y_mat.gram_matrix_parallel(n_threads)?;
-    let ztx = z_mat.transpose_mul_parallel(&centered, n_threads)?;
-    let yty_slice = yty.as_slice();
-    let ztx_slice = ztx.as_slice();
-
-    let c_factor = 2.0 - t_f / t_div;
-    let inv_t_div = 1.0 / t_div;
-
     let mut pi_acc = NeumaierSum::new();
     let mut rho_diag_acc = NeumaierSum::new();
     let mut rho_off_acc = NeumaierSum::new();
+    let c_factor = 2.0 - t_f / t_div;
+    let yty_slice = &ws.yty_buf[..nn];
+    let ztx_slice = &ws.ztx_buf[..nn];
+    let xtz_slice = &ws.xtz_buf[..nn];
 
     for i in 0..n {
         let sii = s_slice[i * n + i];
+        if need_diagnostics {
+            target_data[i * n + i] = sii;
+        }
+        let sqrt_i = s_sqrt[i];
         let pi_ii = (yty_slice[i * n + i] * inv_t_div - c_factor * sii * sii).max(0.0);
         pi_acc.add(pi_ii);
         rho_diag_acc.add(pi_ii);
 
         for j in (i + 1)..n {
-            let sij = s_slice[i * n + j];
+            let ij = i * n + j;
+            let ji = j * n + i;
+            let sij = s_slice[ij];
             let sjj = s_slice[j * n + j];
-            let pi_ij = (yty_slice[i * n + j] * inv_t_div - c_factor * sij * sij).max(0.0);
+            let sqrt_j = s_sqrt[j];
+            let fij = r_bar * sqrt_i * sqrt_j;
+            if need_diagnostics {
+                target_data[ij] = fij;
+                target_data[ji] = fij;
+            }
+            let diff = fij - sij;
+            gamma_acc.add(2.0 * diff * diff);
+
+            let pi_ij = (yty_slice[ij] * inv_t_div - c_factor * sij * sij).max(0.0);
             pi_acc.add(2.0 * pi_ij);
 
-            let theta_ii_ij = ztx_slice[i * n + j] * inv_t_div - c_factor * sii * sij;
-            let theta_jj_ij = ztx_slice[j * n + i] * inv_t_div - c_factor * sjj * sij;
-            let term =
-                (s_sqrt[j] / s_sqrt[i]) * theta_ii_ij + (s_sqrt[i] / s_sqrt[j]) * theta_jj_ij;
-            // Both (i, j) and (j, i) contribute identically to the off-diagonal sum
+            // ztx[i, j] = sum x_i^3 x_j; xtz[i, j] = sum x_i x_j^3 = ztx[j, i]
+            let theta_ii_ij = ztx_slice[ij] * inv_t_div - c_factor * sii * sij;
+            let theta_jj_ij = xtz_slice[ij] * inv_t_div - c_factor * sjj * sij;
+            let term = (sqrt_j / sqrt_i) * theta_ii_ij + (sqrt_i / sqrt_j) * theta_jj_ij;
             rho_off_acc.add(2.0 * term);
         }
     }
 
+    let gamma_hat = gamma_acc.total();
     let pi_hat = pi_acc.total();
     let rho_hat = rho_diag_acc.total() + 0.5 * r_bar * rho_off_acc.total();
     let delta = if gamma_hat <= 0.0 {
@@ -593,19 +768,86 @@ fn ledoit_wolf_constant_correlation_with_threads(
         (kappa_hat / t_div).clamp(0.0, 1.0)
     };
 
-    let covariance = blend_symmetric(target.as_slice(), s_slice, n, delta)?;
-    let (correlation, volatilities) = covariance_to_correlation(&covariance)?;
+    // Blend shrunk covariance (and optional correlation / target diagnostics)
+    let one_minus = 1.0 - delta;
+    let mut shrunk = vec![0.0_f64; nn];
+    let mut corr = if need_diagnostics {
+        vec![0.0_f64; nn]
+    } else {
+        Vec::new()
+    };
+    let mut vols = Vec::with_capacity(n);
+    for (i, &sqrt_i) in s_sqrt.iter().enumerate().take(n) {
+        let diag_idx = i * n + i;
+        let sii = s_slice[diag_idx];
+        shrunk[diag_idx] = sii;
+        if need_diagnostics {
+            corr[diag_idx] = 1.0;
+        }
+        vols.push(sqrt_i);
+    }
+    for i in 0..n {
+        let sqrt_i = s_sqrt[i];
+        let vi = vols[i];
+        for j in (i + 1)..n {
+            let ij = i * n + j;
+            let ji = j * n + i;
+            let fij = r_bar * sqrt_i * s_sqrt[j];
+            let v = delta * fij + one_minus * s_slice[ij];
+            if !v.is_finite() {
+                return Err(KellyError::NonFiniteValue {
+                    context: "covariance::ledoit_wolf_constant_correlation",
+                    index: ij,
+                    value: v,
+                });
+            }
+            shrunk[ij] = v;
+            shrunk[ji] = v;
+            if need_diagnostics {
+                let rho = (v / (vi * vols[j])).clamp(-1.0, 1.0);
+                corr[ij] = rho;
+                corr[ji] = rho;
+            }
+        }
+    }
+
+    let covariance = Matrix::from_vec_unchecked_finite(n, n, shrunk);
+    let (correlation, target_matrix) = if need_diagnostics {
+        (
+            Matrix::from_vec_unchecked_finite(n, n, corr),
+            Some(Matrix::from_vec_unchecked_finite(n, n, target_data)),
+        )
+    } else {
+        (Matrix::from_vec_unchecked_finite(0, 0, Vec::new()), None)
+    };
 
     Ok(CovarianceEstimate {
-        mean,
+        mean: ws.mean.clone(),
         covariance,
         correlation,
-        volatilities,
+        volatilities: vols,
         shrinkage_intensity: Some(delta),
-        target_matrix: Some(target),
+        target_matrix,
         n_observations: t,
         n_assets: n,
     })
+}
+
+fn ledoit_wolf_constant_correlation_with_threads(
+    returns: &Matrix,
+    ddof: DofConvention,
+    n_threads: Option<usize>,
+) -> Result<CovarianceEstimate> {
+    let mut ws = CovWorkspace::new();
+    ledoit_wolf_constant_correlation_slice_with_ws(
+        returns.as_slice(),
+        returns.nrows(),
+        returns.ncols(),
+        ddof,
+        n_threads,
+        true,
+        &mut ws,
+    )
 }
 
 /// Estimates Oracle Approximating Shrinkage (Chen et al. 2010) covariance toward scaled identity.
@@ -680,6 +922,40 @@ pub fn estimate_covariance(
     estimator: &CovarianceEstimator,
 ) -> Result<CovarianceEstimate> {
     estimate_covariance_parallel(returns, estimator, Some(1))
+}
+
+/// Dispatches covariance estimation on a contiguous row-major slice reusing `ws`
+/// to avoid per-fold heap allocations in walk-forward backtests.
+pub(crate) fn estimate_covariance_slice_with_ws(
+    raw: &[f64],
+    t: usize,
+    n: usize,
+    estimator: &CovarianceEstimator,
+    n_threads: Option<usize>,
+    ws: &mut CovWorkspace,
+) -> Result<CovarianceEstimate> {
+    match *estimator {
+        CovarianceEstimator::Sample { ddof } => {
+            sample_covariance_slice_with_ws(raw, t, n, ddof, n_threads, ws)
+        }
+        CovarianceEstimator::Ewma { decay, ddof } => {
+            let mat = Matrix::from_vec_unchecked_finite(t, n, raw.to_vec());
+            ewma_covariance(&mat, decay, ddof)
+        }
+        CovarianceEstimator::LedoitWolf { target, ddof } => match target {
+            ShrinkageTarget::ScaledIdentity => {
+                let mat = Matrix::from_vec_unchecked_finite(t, n, raw.to_vec());
+                ledoit_wolf_identity_with_threads(&mat, ddof, n_threads)
+            }
+            ShrinkageTarget::ConstantCorrelation => ledoit_wolf_constant_correlation_slice_with_ws(
+                raw, t, n, ddof, n_threads, false, ws,
+            ),
+            ShrinkageTarget::OracleApproximating => {
+                let mat = Matrix::from_vec_unchecked_finite(t, n, raw.to_vec());
+                oas_covariance_with_threads(&mat, n_threads)
+            }
+        },
+    }
 }
 
 /// Dispatches covariance estimation according to [`CovarianceEstimator`], using up to

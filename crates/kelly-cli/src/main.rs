@@ -974,7 +974,7 @@ fn cmd_parity(args: &ParsedArgs) -> Result<()> {
         &KellyConfig {
             fraction: 1.0,
             risk_free_rate: mean_rf,
-            kkt_tol: 1e-12,
+            kkt_tol: 1e-14,
             ..KellyConfig::default()
         },
     )?;
@@ -985,7 +985,7 @@ fn cmd_parity(args: &ParsedArgs) -> Result<()> {
         &KellyConfig {
             fraction: 0.5,
             risk_free_rate: mean_rf,
-            kkt_tol: 1e-12,
+            kkt_tol: 1e-14,
             ..KellyConfig::default()
         },
     )?;
@@ -996,7 +996,7 @@ fn cmd_parity(args: &ParsedArgs) -> Result<()> {
         &KellyConfig {
             fraction: 0.5,
             risk_free_rate: mean_rf,
-            kkt_tol: 1e-12,
+            kkt_tol: 1e-14,
             ..KellyConfig::default()
         },
     )?;
@@ -1007,7 +1007,7 @@ fn cmd_parity(args: &ParsedArgs) -> Result<()> {
         &KellyConfig {
             fraction: 0.5,
             risk_free_rate: mean_rf,
-            kkt_tol: 1e-12,
+            kkt_tol: 1e-14,
             ..KellyConfig::default()
         },
     )?;
@@ -1294,6 +1294,49 @@ fn cmd_bench(args: &ParsedArgs) -> Result<()> {
         last_summary = s;
     }
 
+    let median_e2e_ms = median_f64(&warm_e2e_ms);
+    let median_load_ms = median_f64(&warm_load_ms);
+    let median_compute_ms = median_f64(&warm_compute_ms);
+
+    // 3. Thread scaling comparison (1 thread vs N threads) on the same warm pipeline
+    let (threads_1_ms, threads_1_compute_ms) = if threads <= 1 {
+        (median_e2e_ms, median_compute_ms)
+    } else {
+        let mut t1_e2e = Vec::with_capacity(runs);
+        let mut t1_comp = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let e_t0 = Instant::now();
+            let l_t0 = Instant::now();
+            let warm_panel =
+                ReturnPanel::from_wide_csv_auto(&input_path, date_col, rf_col, policy)?;
+            let _l_ms = elapsed_ms(l_t0);
+            let c_t0 = Instant::now();
+            let _ = run_core_pipeline(
+                &warm_panel,
+                1,
+                fraction,
+                rf_default,
+                periods_per_year,
+                Some(args),
+            )?;
+            let c_ms = elapsed_ms(c_t0);
+            let e_ms = elapsed_ms(e_t0);
+            t1_comp.push(c_ms);
+            t1_e2e.push(e_ms);
+        }
+        (median_f64(&t1_e2e), median_f64(&t1_comp))
+    };
+    let scaling_speedup_e2e = if median_e2e_ms > 0.0 {
+        threads_1_ms / median_e2e_ms
+    } else {
+        0.0
+    };
+    let scaling_speedup_compute = if median_compute_ms > 0.0 {
+        threads_1_compute_ms / median_compute_ms
+    } else {
+        0.0
+    };
+
     let wf_sharpe = last_summary
         .walk_forward
         .as_ref()
@@ -1331,6 +1374,38 @@ fn cmd_bench(args: &ParsedArgs) -> Result<()> {
         ("runs".to_string(), JsonValue::Number(runs as f64)),
         ("threads".to_string(), JsonValue::Number(threads as f64)),
         (
+            "scale_ms_median".to_string(),
+            JsonValue::Number(median_e2e_ms),
+        ),
+        (
+            "scale_compute_ms_median".to_string(),
+            JsonValue::Number(median_compute_ms),
+        ),
+        (
+            "threads_scaling".to_string(),
+            JsonValue::Object(vec![
+                ("threads_1_ms".to_string(), JsonValue::Number(threads_1_ms)),
+                (
+                    "threads_1_compute_ms".to_string(),
+                    JsonValue::Number(threads_1_compute_ms),
+                ),
+                ("threads_n".to_string(), JsonValue::Number(threads as f64)),
+                ("threads_n_ms".to_string(), JsonValue::Number(median_e2e_ms)),
+                (
+                    "threads_n_compute_ms".to_string(),
+                    JsonValue::Number(median_compute_ms),
+                ),
+                (
+                    "speedup_e2e".to_string(),
+                    JsonValue::Number(scaling_speedup_e2e),
+                ),
+                (
+                    "speedup_compute".to_string(),
+                    JsonValue::Number(scaling_speedup_compute),
+                ),
+            ]),
+        ),
+        (
             "cold_end_to_end_ms".to_string(),
             JsonValue::Number(cold_end_to_end_ms),
         ),
@@ -1341,7 +1416,7 @@ fn cmd_bench(args: &ParsedArgs) -> Result<()> {
         ),
         (
             "median_end_to_end_ms".to_string(),
-            JsonValue::Number(median_f64(&warm_e2e_ms)),
+            JsonValue::Number(median_e2e_ms),
         ),
         (
             "min_end_to_end_ms".to_string(),
@@ -1353,11 +1428,11 @@ fn cmd_bench(args: &ParsedArgs) -> Result<()> {
         ),
         (
             "median_load_ms".to_string(),
-            JsonValue::Number(median_f64(&warm_load_ms)),
+            JsonValue::Number(median_load_ms),
         ),
         (
             "median_compute_ms".to_string(),
-            JsonValue::Number(median_f64(&warm_compute_ms)),
+            JsonValue::Number(median_compute_ms),
         ),
         (
             "warm_end_to_end_runs_ms".to_string(),
