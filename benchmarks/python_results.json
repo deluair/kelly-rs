@@ -1,0 +1,199 @@
+{
+  "python_version": "3.12.14",
+  "numpy_version": "2.6.0",
+  "datasets": {
+    "parity": {
+      "input": "/Volumes/T7/rust-econ-fleet/repos/kelly-rs/benchmarks/data/parity.csv",
+      "periods_per_year": 252.0,
+      "bench": {
+        "command": "bench",
+        "input": "/Volumes/T7/rust-econ-fleet/repos/kelly-rs/benchmarks/data/parity.csv",
+        "n_periods": 756,
+        "n_assets": 30,
+        "runs": 3,
+        "peak_rss_mb": 168.765625,
+        "cold_end_to_end_ms": 21.400958998128772,
+        "cold_load_ms": 2.6700409362092614,
+        "cold_compute_ms": 18.730167066678405,
+        "median_end_to_end_ms": 19.467458012513816,
+        "min_end_to_end_ms": 18.902915995568037,
+        "max_end_to_end_ms": 19.679915974847972,
+        "median_load_ms": 1.5455830143764615,
+        "median_compute_ms": 17.92141597252339,
+        "warm_end_to_end_runs_ms": [
+          19.679915974847972,
+          19.467458012513816,
+          18.902915995568037
+        ],
+        "warm_compute_runs_ms": [
+          18.107666983269155,
+          17.92141597252339,
+          17.52679201308638
+        ],
+        "stage_median_ms": {
+          "covariance": 0.1662500435486436,
+          "erc": 0.46837504487484694,
+          "hrp_single": 0.34941709600389004,
+          "hrp_ward": 0.31112495344132185,
+          "kelly_quadratic": 0.5872909678146243,
+          "kelly_empirical": 1.0781249729916453,
+          "walk_forward": 14.88387503195554
+        },
+        "key_estimates": {
+          "lw_shrinkage_intensity": 0.04282124515662925,
+          "erc_portfolio_volatility": 0.006632621076941443,
+          "erc_max_rc_error": 1.3877787807814457e-17,
+          "erc_iterations": 27,
+          "hrp_single_volatility": 0.0057198338215234176,
+          "hrp_ward_volatility": 0.005776910600066905,
+          "kelly_quadratic_log_growth": 0.0007411058051813824,
+          "kelly_quadratic_kkt_residual": 1.1102230246251565e-16,
+          "kelly_empirical_log_growth": 0.0007408065690373809,
+          "kelly_empirical_kkt_residual": 2.7755575615628914e-16,
+          "walk_forward_folds": 24,
+          "walk_forward_annualized_sharpe": 0.8797298053242392,
+          "walk_forward_max_drawdown": 0.08996283336557054
+        }
+      },
+      "parity_elapsed_ms": 51.733292057178915,
+      "parity_key_checks": {
+        "erc_max_rc_error": 2.0816681711721685e-17,
+        "erc_portfolio_volatility": 0.006631612333654221,
+        "hrp_single_volatility": 0.005718043503403631,
+        "hrp_ward_volatility": 0.005775206597476983,
+        "kelly_quad_half_log_growth": 0.0007410086014083472,
+        "kelly_emp_half_log_growth": 0.0007408065690373464,
+        "lw_cc_shrinkage": 0.04282124515662925
+      }
+    },
+    "scale": {
+      "input": "/Volumes/T7/rust-econ-fleet/repos/kelly-rs/benchmarks/data/scale.csv",
+      "periods_per_year": 252.0,
+      "bench": {
+        "command": "bench",
+        "input": "/Volumes/T7/rust-econ-fleet/repos/kelly-rs/benchmarks/data/scale.csv",
+        "n_periods": 2500,
+        "n_assets": 200,
+        "runs": 3,
+        "peak_rss_mb": 228.625,
+        "cold_end_to_end_ms": 312.29770893696696,
+        "cold_load_ms": 17.25050003733486,
+        "cold_compute_ms": 295.0464580208063,
+        "median_end_to_end_ms": 300.0837080180645,
+        "min_end_to_end_ms": 297.95762500725687,
+        "max_end_to_end_ms": 301.5998339978978,
+        "median_load_ms": 10.486625018529594,
+        "median_compute_ms": 289.5460840081796,
+        "warm_end_to_end_runs_ms": [
+          297.95762500725687,
+          300.0837080180645,
+          301.5998339978978
+        ],
+        "warm_compute_runs_ms": [
+          287.4703750712797,
+          289.5460840081796,
+          291.65487503632903
+        ],
+        "stage_median_ms": {
+          "covariance": 1.7537910025566816,
+          "erc": 1.4247919898480177,
+          "hrp_single": 2.5888329837471247,
+          "hrp_ward": 2.625499968416989,
+          "kelly_quadratic": 1.4214999973773956,
+          "kelly_empirical": 5.811250070109963,
+          "walk_forward": 273.0971670243889
+        },
+        "key_estimates": {
+          "lw_shrinkage_intensity": 0.0238222445454854,
+          "erc_portfolio_volatility": 0.005525242192746031,
+          "erc_max_rc_error": 9.540979117872439e-18,
+          "erc_iterations": 35,
+          "hrp_single_volatility": 0.0047352814158439895,
+          "hrp_ward_volatility": 0.004679387965352873,
+          "kelly_quadratic_log_growth": 0.0011323801790333985,
+          "kelly_quadratic_kkt_residual": 1.0842021724855044e-19,
+          "kelly_empirical_log_growth": 0.0011320641484573284,
+          "kelly_empirical_kkt_residual": 9.023892744153272e-13,
+          "walk_forward_folds": 107,
+          "walk_forward_annualized_sharpe": 0.423714280140787,
+          "walk_forward_max_drawdown": 0.16718998279226138
+        }
+      },
+      "parity_elapsed_ms": 392.20562495756894,
+      "parity_key_checks": {
+        "erc_max_rc_error": 6.938893903907228e-18,
+        "erc_portfolio_volatility": 0.005524852956230424,
+        "hrp_single_volatility": 0.004689382675702672,
+        "hrp_ward_volatility": 0.004677973789015105,
+        "kelly_quad_half_log_growth": 0.0011324719019988258,
+        "kelly_emp_half_log_growth": 0.0011320641484088834,
+        "lw_cc_shrinkage": 0.0238222445454854
+      }
+    },
+    "empirical": {
+      "input": "/Volumes/T7/rust-econ-fleet/repos/kelly-rs/benchmarks/data/empirical.csv",
+      "periods_per_year": 12.0,
+      "bench": {
+        "command": "bench",
+        "input": "/Volumes/T7/rust-econ-fleet/repos/kelly-rs/benchmarks/data/empirical.csv",
+        "n_periods": 796,
+        "n_assets": 19,
+        "runs": 3,
+        "peak_rss_mb": 228.671875,
+        "cold_end_to_end_ms": 28.326125000603497,
+        "cold_load_ms": 1.575208967551589,
+        "cold_compute_ms": 26.75045793876052,
+        "median_end_to_end_ms": 27.64874999411404,
+        "min_end_to_end_ms": 27.501333970576525,
+        "max_end_to_end_ms": 27.721834019757807,
+        "median_load_ms": 1.2082919711247087,
+        "median_compute_ms": 26.41695796046406,
+        "warm_end_to_end_runs_ms": [
+          27.64874999411404,
+          27.721834019757807,
+          27.501333970576525
+        ],
+        "warm_compute_runs_ms": [
+          26.41695796046406,
+          26.51329105719924,
+          26.304916013032198
+        ],
+        "stage_median_ms": {
+          "covariance": 0.10379101149737835,
+          "erc": 1.052540959790349,
+          "hrp_single": 0.25633303448557854,
+          "hrp_ward": 0.22308400366455317,
+          "kelly_quadratic": 0.5185829941183329,
+          "kelly_empirical": 1.5762499533593655,
+          "walk_forward": 22.687291027978063
+        },
+        "key_estimates": {
+          "lw_shrinkage_intensity": 0.18510087715888385,
+          "erc_portfolio_volatility": 0.01578187441539343,
+          "erc_max_rc_error": 3.469446951953614e-17,
+          "erc_iterations": 42,
+          "hrp_single_volatility": 0.011949399081083655,
+          "hrp_ward_volatility": 0.012215596918332997,
+          "kelly_quadratic_log_growth": 0.008898554109934086,
+          "kelly_quadratic_kkt_residual": 1.3877787807814457e-17,
+          "kelly_empirical_log_growth": 0.008950311629675625,
+          "kelly_empirical_kkt_residual": 2.9254376698872875e-14,
+          "walk_forward_folds": 26,
+          "walk_forward_annualized_sharpe": 0.0129491997228268,
+          "walk_forward_max_drawdown": 0.2770160511069013
+        }
+      },
+      "parity_elapsed_ms": 41.51737492065877,
+      "parity_key_checks": {
+        "erc_max_rc_error": 2.7755575615628914e-17,
+        "erc_portfolio_volatility": 0.014821239053570606,
+        "hrp_single_volatility": 0.011395468986157245,
+        "hrp_ward_volatility": 0.011666953327487338,
+        "kelly_quad_half_log_growth": 0.008918693666050342,
+        "kelly_emp_half_log_growth": 0.008950311629677354,
+        "lw_cc_shrinkage": 0.18510087715888385
+      }
+    }
+  },
+  "peak_rss_mb": 228.671875
+}

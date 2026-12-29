@@ -1,0 +1,45 @@
+{
+  "engine": "StataNow 19.5 SE",
+  "stata_version": "19.5",
+  "parity_metrics": {
+    "erc_max_rc_error": 2.0816681711721685e-17,
+    "erc_portfolio_volatility": 6.6316123336542208e-03,
+    "hrp_single_volatility": 5.7180435034036312e-03,
+    "hrp_ward_volatility": 5.7752065974769834e-03,
+    "kelly_quad_half_log_growth": 7.4100860140834666e-04,
+    "kelly_emp_half_log_growth": 7.4080656903738090e-04,
+    "lw_cc_shrinkage": 4.2821245156629245e-02
+  },
+  "parity_ms": 2.7000000000000000e+02,
+  "parity_n": 756,
+  "parity_p": 30,
+  "scale_ms_median": 1.2630000000000000e+03,
+  "scale_runs_ms": [1.3040000000000000e+03, 1.2630000000000000e+03, 1.2520000000000000e+03],
+  "scale_n": 2500,
+  "scale_p": 200,
+  "scale_compute_ms_median": 1.0600000000000000e+03,
+  "scale_stage_median_ms": {
+    "covariance": 3.8000000000000000e+01,
+    "erc": 3.0000000000000000e+00,
+    "hrp_single": 4.4000000000000043e+01,
+    "hrp_ward": 4.2000000000000000e+01,
+    "kelly_quadratic": 4.0000000000000000e+00,
+    "kelly_empirical": 3.5000000000000000e+01,
+    "walk_forward": 8.9300000000000000e+02
+  },
+  "scale_key_estimates": {
+    "lw_shrinkage_intensity": 2.3822244545485274e-02,
+    "erc_portfolio_volatility": 5.5252421927460315e-03,
+    "erc_max_rc_error": 9.5409791178724390e-18,
+    "erc_iterations": 7,
+    "hrp_single_volatility": 4.7352814158439904e-03,
+    "hrp_ward_volatility": 4.6793879653528750e-03,
+    "kelly_quadratic_log_growth": 1.1323801790333976e-03,
+    "kelly_quadratic_kkt_residual": 1.1102230246251565e-16,
+    "kelly_empirical_log_growth": 1.1320641484573286e-03,
+    "kelly_empirical_kkt_residual": 9.0249335782388584e-13,
+    "walk_forward_folds": 107,
+    "walk_forward_annualized_sharpe": 4.2371428014079165e-01,
+    "walk_forward_max_drawdown": 1.6718998279226116e-01
+  }
+}

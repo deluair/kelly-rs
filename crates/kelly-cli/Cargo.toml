@@ -1,0 +1,14 @@
+[package]
+name = "kelly-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-dependency command-line interface for kelly-core portfolio optimization and purged walk-forward backtesting"
+
+[[bin]]
+name = "kelly"
+path = "src/main.rs"
+
+[dependencies]
+kelly-core = { path = "../kelly-core" }

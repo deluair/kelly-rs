@@ -1,0 +1,49 @@
+{
+  "engine": "R",
+  "r_version": "R version 4.6.2 (2026-10-29)",
+  "parity_metrics": {
+    "erc_max_rc_error": 2.0816681711721685e-17,
+    "erc_portfolio_volatility": 0.0066316123336542208,
+    "hrp_single_volatility": 0.0057180435034036312,
+    "hrp_ward_volatility": 0.0057752065974769834,
+    "kelly_quad_half_log_growth": 0.00074100860140834611,
+    "kelly_emp_half_log_growth": 0.0007408065690373809,
+    "lw_cc_shrinkage": 0.042821245156629259
+  },
+  "parity_ms": 128,
+  "parity_n": 756,
+  "parity_p": 30,
+  "scale_ms_median": 549,
+  "scale_runs_ms": [
+    591,
+    549,
+    547
+  ],
+  "scale_n": 2500,
+  "scale_p": 200,
+  "scale_compute_ms_median": 535,
+  "scale_stage_median_ms": {
+    "covariance": 6,
+    "erc": 2,
+    "hrp_single": 5,
+    "hrp_ward": 5,
+    "kelly_quadratic": 3,
+    "kelly_empirical": 11,
+    "walk_forward": 502
+  },
+  "scale_key_estimates": {
+    "lw_shrinkage_intensity": 0.02382224454548525,
+    "erc_portfolio_volatility": 0.0055252421927460315,
+    "erc_max_rc_error": 2.3418766925686896e-17,
+    "erc_iterations": 38,
+    "hrp_single_volatility": 0.0047352814158439895,
+    "hrp_ward_volatility": 0.0046793879653528724,
+    "kelly_quadratic_log_growth": 0.001132380179033398,
+    "kelly_quadratic_kkt_residual": 2.7755575615628914e-17,
+    "kelly_empirical_log_growth": 0.0011320641484573288,
+    "kelly_empirical_kkt_residual": 9.0244478556655849e-13,
+    "walk_forward_folds": 107,
+    "walk_forward_annualized_sharpe": 0.42371428014079177,
+    "walk_forward_max_drawdown": 0.16718998279226072
+  }
+}

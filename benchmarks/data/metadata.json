@@ -1,0 +1,93 @@
+{
+  "seed": 42,
+  "datasets": {
+    "parity": {
+      "n_periods": 756,
+      "n_assets": 30,
+      "n_sectors": 5,
+      "seed": 42,
+      "intra_sector_corr": 0.6,
+      "inter_sector_corr": 0.15,
+      "periods_per_year": 252.0,
+      "date_start": "2023-01-02",
+      "date_end": "2025-11-24",
+      "min_simple_return": -0.06629409143588941,
+      "max_simple_return": 0.06994165313900069,
+      "rf_daily_mean": 0.00016512786424278822,
+      "sample_cov_min_eig": 1.966470285948412e-05,
+      "sample_cov_max_eig": 0.0019063376816618911,
+      "sample_cov_cond": 96.94210460660385,
+      "file": "benchmarks/data/parity.csv",
+      "size_bytes": 524069
+    },
+    "scale": {
+      "n_periods": 2500,
+      "n_assets": 200,
+      "n_sectors": 10,
+      "seed": 1042,
+      "intra_sector_corr": 0.55,
+      "inter_sector_corr": 0.12,
+      "periods_per_year": 252.0,
+      "date_start": "2016-01-04",
+      "date_end": "2025-08-01",
+      "min_simple_return": -0.11076314999210733,
+      "max_simple_return": 0.1031033097302329,
+      "rf_daily_mean": 0.00012074491159130405,
+      "sample_cov_min_eig": 1.589944181640373e-05,
+      "sample_cov_max_eig": 0.009319874473510632,
+      "sample_cov_cond": 586.1762055001929,
+      "file": "benchmarks/data/scale.csv",
+      "size_bytes": 11060533
+    },
+    "empirical": {
+      "sources": [
+        "/Volumes/T7/rust-econ-fleet/real_data/wb_energy_commodities_real.csv",
+        "/Volumes/T7/rust-econ-fleet/real_data/shiller_ie_real.csv"
+      ],
+      "n_periods": 796,
+      "n_assets": 19,
+      "periods_per_year": 12.0,
+      "date_start": "1960-02-01",
+      "date_end": "2026-05-01",
+      "assets": [
+        "SHILLER_SP500_NOM_TR",
+        "SHILLER_US10Y_NOM_TR",
+        "WB_Sorghum",
+        "WB_Soybean_meal",
+        "WB_Soybean_oil",
+        "WB_Soybeans",
+        "WB_Sugar_EU",
+        "WB_Sugar_US",
+        "WB_Sugar_world",
+        "WB_TSP",
+        "WB_Tea_Colombo",
+        "WB_Tea_Kolkata",
+        "WB_Tea_Mombasa",
+        "WB_Tea_avg_3_auctions",
+        "WB_Tin",
+        "WB_Tobacco_US_import_u_v",
+        "WB_Urea",
+        "WB_Wheat_US_HRW",
+        "WB_Zinc"
+      ],
+      "min_simple_return": -0.5119047619047619,
+      "max_simple_return": 3.4104938271604945,
+      "rf_monthly_mean": 0.004648731823514052,
+      "sample_cov_min_eig": 0.00016554762903669813,
+      "sample_cov_max_eig": 0.030984541885746283,
+      "sample_cov_cond": 187.16391207800214,
+      "vix_regime_context": {
+        "source_file": "/Volumes/T7/rust-econ-fleet/real_data/cboe_vix_real.csv",
+        "daily_rows_vix": 5823,
+        "monthly_observations": 277,
+        "date_start": "2003-12",
+        "date_end": "2026-12",
+        "mean_month_end_vix": 19.0327797833935,
+        "max_month_end_vix": 59.89,
+        "min_month_end_vix": 9.51
+      },
+      "file": "benchmarks/data/empirical.csv",
+      "size_bytes": 300395
+    }
+  }
+}
