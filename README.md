@@ -253,6 +253,47 @@ fn run_pipeline(csv_path: &Path) -> Result<()> {
 }
 ```
 
+### Foreign-Language Wrappers (Python, R & Stata)
+
+Zero-extra-crate wrappers invoke the compiled `kelly` binary directly (`KELLY_BIN`, `CARGO_TARGET_DIR`, `./target/release/kelly`, or `PATH`) with lossless IEEE-754 CSV/JSON marshaling and no PyO3/extendr/C-plugin build chain:
+
+- **Python ([`wrappers/python/kelly_py.py`](wrappers/python/kelly_py.py))** — accepts NumPy 2-D arrays, pandas DataFrames, or CSV paths; returns typed dataclasses with `numpy.ndarray` weights, risk contributions, and bootstrap CIs (`estimate`, `erc`, `hrp`, `kelly`, `backtest`, `covariance`, `KellyClient`):
+
+  ```python
+  import sys, numpy as np
+  sys.path.insert(0, "wrappers/python")
+  import kelly_py as kp
+
+  res = kp.estimate(returns_2d, assets=["SP500", "UST10Y", "GOLD"], fraction=0.5)
+  erc_w = res.erc.weights          # np.ndarray (float64)
+  wf_sr = res.walk_forward.annualized_sharpe
+  ```
+
+  Run built-in doctests and example: `python3 -m doctest -v wrappers/python/kelly_py.py && python3 wrappers/python/kelly_py.py`.
+
+- **R ([`wrappers/r/kelly.R`](wrappers/r/kelly.R))** — marshals matrices, `data.frame`, `data.table`, or CSV paths via `data.table::fwrite` (with base-R fallback) and parses JSON in pure base R (zero `jsonlite` dependency), returning tidy R lists and `data.frame`s (`kelly_estimate`, `kelly_erc`, `kelly_hrp`, `kelly_allocate`, `kelly_backtest`, `kelly_cov`, unified `kelly()`):
+
+  ```r
+  source("wrappers/r/kelly.R")
+  res <- kelly_estimate(returns_df, fraction = 0.5, train_window = 126, rebalance_step = 21)
+  res$weights       # tidy data.frame: asset, erc, hrp_single, hrp_ward, kelly_quadratic, kelly_empirical
+  res$walk_forward  # 1-row data.frame of purged walk-forward metrics
+  ```
+
+  Run self-test: `Rscript wrappers/r/kelly.R`.
+
+- **Stata ([`wrappers/stata/kelly.ado`](wrappers/stata/kelly.ado))** — zero-SSC `.ado` command wrapping `kelly` via lossless Mata temporary CSV export + `shell` + pure-Mata JSON parser, storing matrices (`e(b)`, `e(weights)`, `e(w_erc)`, …) and scalars (`erc_vol`, `hrp_ward_vol`, `kelly_emp_log_growth`, `wf_sharpe`, `wf_max_dd`, `lw_shrinkage`, …) into **both `e()` and `r()`**:
+
+  ```stata
+  adopath ++ "wrappers/stata"
+  kelly sp500 ust10y gold, date(t) rfvar(rf) trainwindow(126) rebalancestep(21) purge(5)
+  display e(erc_vol) "  " r(wf_sharpe)
+  matrix list e(weights)
+
+  * Component subcommands: erc, hrp, kelly, backtest, cov
+  kelly sp500 ust10y gold, subcmd(backtest) strategy(hrp-ward) window(expanding) bootstrap(200)
+  ```
+
 ---
 
 ## 5. Numerical Parity & Verification
